@@ -930,68 +930,62 @@ class DownloadBot:
             "Bot API media processed: id={} status={}", message_id, status
         )
         if str(status).endswith("SuccessDownload"):
-            self._submit_bot_api_analysis(chat_id, message_id, final)
+            await self._submit_bot_api_analysis(chat_id, message_id, final)
 
-    def _submit_bot_api_analysis(self, chat_id, message_id, path):
-        """Queue the same analysis the downloader would have run."""
+    async def _submit_bot_api_analysis(self, chat_id, message_id, path):
+        """Analyse the local file here instead of re-downloading it from WebDAV."""
 
         try:
             from module.cloud_drive import CloudDrive
-            from module.resource_analysis.jobs import analysis_jobs
+            from module.download_stat import get_download_result, set_resource_analysis
+            from module.modelbest import normalize_modelbest_config, resolve_api_key
             from module.resource_analysis.library import catalog_store, history_entries
+            from module.resource_analysis.service import analyze_resource
 
-            config = getattr(self.app, "video_classifier_config", {}) or {}
+            config = normalize_modelbest_config(
+                getattr(self.app, "video_classifier_config", {}) or {}
+            )
+            if not config.get("enable") or not resolve_api_key(config):
+                return
+            result = await analyze_resource(
+                    path,
+                    resolve_api_key(config),
+                    api_base=config["api_base"],
+                    model=config["model"],
+                    text_model=config["text_model"],
+                    # The video itself is uploaded now; frames only anchor the
+                    # frame_N references the audit checks, so keep enough of them.
+                    max_frames=max(12, int(config.get("max_frames", 6))),
+                    narrative_frames=config.get("narrative_frames", 24),
+                    timeout=config.get("timeout", 60),
+                    resource_name=os.path.basename(path),
+                    transcribe=bool(config.get("transcribe", False)),
+                    use_subtitles=config.get("use_subtitles") is True,
+                    share_source_text=config.get("share_source_text") is True,
+                    min_confidence=config.get("min_confidence", 0.65),
+                    max_audio_seconds=config.get("max_audio_seconds", 180),
+                )
+            set_resource_analysis(chat_id, message_id, result)
+
             drive = getattr(self.app, "cloud_drive_config", None)
-            if drive is None or not config.get("enable"):
-                return
-            store = catalog_store(drive)
-            entries = history_entries(
-                {chat_id: {message_id: {"file_name": path, "state": "completed",
-                                        "total_size": os.path.getsize(path)}}},
-                self.app.save_path, CloudDrive.get_relative_upload_path,
+            record = (get_download_result().get(chat_id) or {}).get(message_id)
+            if drive is not None and isinstance(record, dict):
+                entries = history_entries(
+                    {chat_id: {message_id: record}},
+                    self.app.save_path,
+                    CloudDrive.get_relative_upload_path,
+                )
+                for entry in entries.values():
+                    catalog_store(drive).put(entry)
+            logger.info(
+                "Bot API media analysed: id={} category={}",
+                message_id, result.get("category"),
             )
-            if not entries:
-                return
-            relative, entry = next(iter(entries.items()))
-            store.put(entry)
-            analysis_jobs.submit(
-                (str(store.path), relative), entry, None, None, config, store
-            )
-            logger.info("Bot API media analysis queued: id={}", message_id)
         except Exception as error:  # noqa: BLE001
             logger.warning(
-                "Bot API media analysis queue failed: {}", type(error).__name__
+                "Bot API media analysis failed: {}", type(error).__name__
             )
 
-    async def download_bot_api_media(self, chat_id, message_id) -> bool:
-        """Queue a media message that arrived through the Bot API fallback."""
-
-        client = getattr(self, "client", None)
-        if client is None:
-            return False
-        try:
-            # Never let a slow client call block the polling thread indefinitely.
-            message = await asyncio.wait_for(
-                client.get_messages(chat_id, message_id), timeout=20
-            )
-        except asyncio.TimeoutError:
-            logger.warning("Bot API media fetch timed out: chat={} id={}", chat_id, message_id)
-            return False
-        if message is None or getattr(message, "empty", False):
-            logger.info("Bot API media message unavailable: chat={} id={}", chat_id, message_id)
-            return False
-        has_media = bool(getattr(message, "media", None)) and bool(
-            getattr(message, getattr(message, "media").value, None)
-        ) if getattr(message, "media", None) else False
-        if not has_media:
-            return False
-        await direct_download(self, chat_id, message, message, client)
-        logger.info(
-            "Bot API media queued: chat={} message_id={}", chat_id, message_id
-        )
-        return True
-
-    @staticmethod
     def bot_api_webhook_send_payload(chat_id, text: str, reply_to_message_id=None):
         payload = {
             "method": "sendMessage",
@@ -2240,12 +2234,15 @@ async def download_forward_media(
         None
     """
 
+    # Only claim the message when it really carries media. A shell message (the
+    # bot client sometimes delivers one without media) must stay unclaimed so the
+    # Bot API path, which does carry file ids, can download it over HTTP.
+    if not (message.media and getattr(message, message.media.value)):
+        return
     if not _bot.mark_private_message_processed(message.chat.id, message.id):
         return
-
-    if message.media and getattr(message, message.media.value):
-        await direct_download(_bot, message.from_user.id, message, message, client)
-        return
+    await direct_download(_bot, message.from_user.id, message, message, client)
+    return
 
     await client.send_message(
         message.from_user.id,
