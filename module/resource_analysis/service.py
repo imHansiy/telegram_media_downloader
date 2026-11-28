@@ -29,7 +29,8 @@ from module.modelbest import (
     request_admission,
 )
 
-from .evidence import Evidence, extract_evidence
+from .evidence import (Evidence, extract_evidence, limit_image_payload,
+                       MAX_FRAME_BYTES_WITH_VIDEO)
 from .focus import needs_focus, supplement_evidence
 from .source import publisher_context, publisher_instruction
 from .timeline import segment_requests, segment_prompt, parse_segment, agreed_segment_notes, same_observation, read_agreement
@@ -353,7 +354,7 @@ class CompletionClient:
                 "model_requests": copy.deepcopy(self.requests), "usage": usage}
 
     async def __call__(self, prompt, evidence):
-        input_kind = "vision" if evidence.images else "text"
+        input_kind = "vision" if (evidence.images or evidence.videos) else "text"
         model = self.model if evidence.images else self.text_model
         options = {"temperature": 0, "max_tokens": 2800 if prompt.startswith("阶段三") else 1400,
                    "stream": False, **copy.deepcopy(self.request_options[input_kind])}
@@ -371,10 +372,39 @@ class CompletionClient:
                 "json_schema": {"name": "stage_output", "schema": evidence.output_schema, "strict": True},
             }
         content = prompt
-        if evidence.images:
+        if evidence.videos:
+            # The provider reads the compressed video directly. The sampled
+            # frames stay attached because events cite frame_N references and the
+            # independent audit must be able to check them.
+            content = [{"type": "text", "text": prompt}]
+            for video in evidence.videos:
+                content.append({"type": "video_url", "video_url": {"url": video}})
+            frames, _ = limit_image_payload(evidence.images, budget=MAX_FRAME_BYTES_WITH_VIDEO)
+            timestamps = evidence.sampling.get("timestamps", [])
+            for index, data in enumerate(frames):
+                if index < len(timestamps):
+                    content.append({
+                        "type": "text",
+                        "text": f"采样画面 {index + 1}（引用 frame_{index + 1}），视频时间 {timestamps[index]:g} 秒（非连续帧）",
+                    })
+                content.append({"type": "image_url", "image_url": {"url": data}})
+            content[0]["text"] = (
+                prompt
+                + "\n已附上压缩后的完整视频，可直接观看整段过程；同时附上采样画面，"
+                  "事件引用 frame_N 时以对应画面为准。"
+            )
+        if evidence.images and not evidence.videos:
+            # Keep one request under the provider's body limit (~23 MB). Frames
+            # are the only payload, so a multi-GB source never travels whole.
+            images, budget_note = limit_image_payload(evidence.images)
+            if budget_note and budget_note not in evidence.limitations:
+                evidence.limitations.append(budget_note)
+                if isinstance(attempt, dict):
+                    attempt["payload_limited"] = True
+        if evidence.images and not evidence.videos:
             content = [{"type": "text", "text": prompt}]
             timestamps = evidence.sampling.get("timestamps", [])
-            for index, data in enumerate(evidence.images):
+            for index, data in enumerate(images):
                 if index < len(timestamps):
                     content.append({
                         "type": "text",
