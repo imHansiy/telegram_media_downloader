@@ -2234,14 +2234,9 @@ async def download_forward_media(
         None
     """
 
-    # Only claim the message when it really carries media. A shell message (the
-    # bot client sometimes delivers one without media) must stay unclaimed so the
-    # Bot API path, which does carry file ids, can download it over HTTP.
-    if not (message.media and getattr(message, message.media.value)):
-        return
-    if not _bot.mark_private_message_processed(message.chat.id, message.id):
-        return
-    await direct_download(_bot, message.from_user.id, message, message, client)
+    # Private-chat media is handled by the Bot API path: it receives the file ids
+    # and downloads over HTTP. Claiming the message here marked it processed and
+    # then the downloader re-fetched a shell without media, dropping the file.
     return
 
     await client.send_message(
