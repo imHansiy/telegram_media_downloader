@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
+from module.modelbest import normalize_modelbest_config, resolve_api_key
 from .library import clean_path
 from .download import download_for_analysis
 from .service import analysis_status, analyze_resource, can_refresh_video_summary
@@ -31,15 +32,13 @@ class AnalysisJobs:
         self, key, entry, url, auth, config, store, *, on_result=None, on_progress=None, mode="full"
     ):
         path = clean_path(entry["path"])
-        config = copy.deepcopy(config)
+        config = normalize_modelbest_config(config)
         if mode not in ("full", "summary", "deep"):
             raise ValueError("无效的分析模式")
         if mode == "summary" and not can_refresh_video_summary(entry.get("analysis")):
             raise ValueError("只有已确认分类的视频可以单独更新简介")
-        if not config.get("enable") or not (
-            config.get("api_key") or os.getenv("OPENAI_API_KEY")
-        ):
-            raise ValueError("请先启用资源分析并配置 API Key")
+        if not config.get("enable") or not resolve_api_key(config):
+            raise ValueError("请先启用资源分析并配置 ModelBest API Key")
         kind = detect_resource_kind(entry["name"], entry.get("content_type", ""))
         if mode == "deep" and kind != "video":
             raise ValueError("深度采样仅适用于视频")
@@ -83,6 +82,8 @@ class AnalysisJobs:
     def _run(
         self, key, entry, url, auth, config, store, *, on_result=None, on_progress=None, mode="full"
     ):
+        config = normalize_modelbest_config(config)
+
         def progress(message):
             self._update(key, message=message)
             if on_progress:
@@ -119,10 +120,10 @@ class AnalysisJobs:
                 analysis = asyncio.run(
                     analyze_resource(
                         local_path,
-                        config.get("api_key") or os.getenv("OPENAI_API_KEY", ""),
-                        api_base=config.get("api_base", "https://api.openai.com/v1"),
-                        model=config.get("model", "gpt-4o-mini"),
-                        reasoning_effort=config.get("reasoning_effort"),
+                        resolve_api_key(config),
+                        api_base=config["api_base"],
+                        model=config["model"],
+                        text_model=config["text_model"],
                         max_frames=config.get("max_frames", 6),
                         narrative_frames=config.get("narrative_frames", 24),
                         timeout=config.get("timeout", 60),

@@ -5,6 +5,12 @@
 
 import { useEffect, useMemo, useState, useRef } from "react";
 import { fetchBootstrap } from "./bootstrap";
+import { applyUiSettings, cloudFromSettings, ruleFromSettings, effectiveSetting, effectiveSettingsConfig, publicSettingsConfig, preserveSettingsOverrides, settingsSubmission, validateSettings, SettingsRequestError } from "./settings";
+import {
+  applyVideoClassifierConfig,
+  publicModelBestConfig,
+  videoClassifierFromConfig,
+} from "./modelbest";
 import {
   Activity,
   CloudLightning,
@@ -20,59 +26,22 @@ import { AccountManager } from "./components/AccountManager";
 import { ConfigPanel } from "./components/ConfigPanel";
 import { FileManager } from "./components/FileManager";
 import { TaskTable } from "./components/TaskTable";
-import { backendProgress, buildDashboardTasks, statusFromBackendState } from "./taskModel";
+import { buildDashboardTasks } from "./taskModel";
+import { botReceiverConflictNotice, initialTaskFeedState, startTaskFeed } from "./taskFeed";
+import type { TaskFeedController } from "./taskFeed";
 import {
   BotAccessConfig,
   BotStatusConfig,
   CloudStorageConfig,
-  MediaType,
   SyncRule,
-  SyncTask,
   TelegramAccount,
   VideoClassifierConfig,
   defaultVideoClassifier,
+  RawSettingsConfig,
+  SettingsSaveResult,
 } from "./types";
 
 type ActiveTab = "dashboard" | "files" | "config" | "accounts";
-
-interface BackendTask {
-  chat: string;
-  id: string;
-  profile_id?: string | null;
-  profileId?: string | null;
-  filename: string;
-  total_size: string;
-  download_progress: string;
-  upload_progress: string;
-  download_speed?: string;
-  upload_speed?: string;
-  save_path?: string;
-  remote_path?: string;
-  relative_path?: string;
-  created_at?: string;
-  completed_at?: string | null;
-  created_ts?: number;
-  completed_ts?: number | null;
-  state?: string;
-  status?: string;
-  phase?: string;
-  phase_label?: string;
-  ai_status?: string;
-  ai_summary?: string;
-  ai_tags?: string[];
-  error?: string;
-}
-
-function backendTaskProfile(item: BackendTask): string | null {
-  return item.profile_id || item.profileId || null;
-}
-
-function backendTaskId(item: BackendTask): string {
-  const profileId = backendTaskProfile(item);
-  return profileId
-    ? `${profileId}:${item.chat}:${item.id}`
-    : `${item.chat}:${item.id}`;
-}
 
 interface BootstrapPayload {
   version: string;
@@ -82,32 +51,23 @@ interface BootstrapPayload {
     session_exists: boolean;
     account: TelegramAccount | null;
     accounts?: TelegramAccount[];
+    botReceiver?: { pollError?: unknown } | null;
   };
 }
 
 const defaultCloudConfig: CloudStorageConfig = {
-  type: "webdav",
+  type: "rclone",
   url: "",
   username: "",
   password: "",
-  remoteDir: "/TelegramBackup",
-  downloadRateLimitKb: 0,
-  uploadRateLimitKb: 0,
+  remoteDir: "",
 };
 
 const defaultRule: SyncRule = {
-  id: "rule-default",
-  sourceType: "all",
-  targetChannels: [],
-  mediaTypes: ["photo", "video", "document", "audio", "voice"],
-  minSizeMb: 0,
-  maxSizeMb: 2048,
+  mediaTypes: ["photo", "video", "document", "audio", "voice", "video_note"],
   savePathPattern: "channel_date",
-  autoSync: true,
+  filePathPrefix: ["chat_title", "media_datetime"],
   generateVideoCovers: true,
-  dateThreshold: new Date(new Date().getFullYear(), 0, 1)
-    .toISOString()
-    .slice(0, 10),
 };
 
 const defaultBotAccess: BotAccessConfig = {
@@ -120,114 +80,12 @@ const defaultBotStatus: BotStatusConfig = {
   statusChatId: "",
 };
 
-function parseHumanBytes(value?: string): number {
-  if (!value) return 0;
-  const match = String(value)
-    .trim()
-    .match(/^([\d.]+)\s*([a-zA-Z]+)?/);
-  if (!match) return 0;
-  const amount = Number(match[1]);
-  const unit = (match[2] || "B").toUpperCase();
-  const factors: Record<string, number> = {
-    B: 1,
-    KB: 1024,
-    MB: 1024 ** 2,
-    GB: 1024 ** 3,
-    TB: 1024 ** 4,
-  };
-  return Math.round(amount * (factors[unit] || 1));
-}
-
-function parseSpeedKb(value?: string): number {
-  if (!value) return 0;
-  return Math.round(parseHumanBytes(value.replace("/s", "")) / 1024);
-}
-
-function mediaTypeFromFilename(filename: string): MediaType {
-  const ext = filename.split(".").pop()?.toLowerCase() || "";
-  if (["jpg", "jpeg", "png", "gif", "webp", "heic"].includes(ext))
-    return "photo";
-  if (["mp4", "mkv", "avi", "mov", "webm", "m4v"].includes(ext)) return "video";
-  if (["mp3", "wav", "flac", "aac", "m4a", "ogg"].includes(ext)) return "audio";
-  if (["opus"].includes(ext)) return "voice";
-  return "document";
-}
-
-function statusFromBackend(item: BackendTask): SyncTask["status"] {
-  return statusFromBackendState(item);
-}
-
-function backendDateToIso(text?: string | null, ts?: number | null): string {
-  if (ts) return new Date(ts * 1000).toISOString();
-  if (!text) return new Date().toISOString();
-  const parsed = Date.parse(`${text.replace(" ", "T")}+08:00`);
-  return Number.isNaN(parsed)
-    ? new Date().toISOString()
-    : new Date(parsed).toISOString();
-}
-
-function taskFromBackend(item: BackendTask): SyncTask {
-  const type = mediaTypeFromFilename(item.filename);
-  const status = statusFromBackend(item);
-  const downloadProgress = backendProgress(item.download_progress, status === "completed");
-  const uploadProgress = backendProgress(item.upload_progress, status === "completed");
-  return {
-    id: backendTaskId(item),
-    profileId: backendTaskProfile(item) || undefined,
-    type,
-    sourceId: item.chat,
-    sourceName: item.chat,
-    filename: item.filename,
-    sizeBytes: parseHumanBytes(item.total_size),
-    createdAt: backendDateToIso(item.created_at, item.created_ts),
-    downloadProgress,
-    uploadProgress,
-    status,
-    phase: item.phase,
-    phaseLabel: item.phase_label,
-    aiStatus: item.ai_status || undefined,
-    aiSummary: item.ai_summary || undefined,
-    aiTags: item.ai_tags || undefined,
-    speedKb: ["downloading", "uploading"].includes(status) ? Math.max(
-      parseSpeedKb(item.download_speed),
-      parseSpeedKb(item.upload_speed),
-    ) : 0,
-    remotePath: item.remote_path || item.save_path || "",
-    errorMsg: item.error || undefined,
-  };
-}
-
 function cloudFromConfig(config: Record<string, any>): CloudStorageConfig {
-  const upload = config.upload_drive || {};
-  return {
-    type: "webdav",
-    url: upload.webdav_url || "",
-    username: upload.webdav_username || "",
-    password: upload.webdav_password || "",
-    remoteDir: upload.remote_dir || defaultCloudConfig.remoteDir,
-    downloadRateLimitKb: 0,
-    uploadRateLimitKb: 0,
-  };
+  return cloudFromSettings(config);
 }
 
 function ruleFromConfig(config: Record<string, any>): SyncRule {
-  const prefix = Array.isArray(config.file_path_prefix)
-    ? config.file_path_prefix.join("/")
-    : "";
-  let savePathPattern: SyncRule["savePathPattern"] = "channel_date";
-  if (prefix === "chat_title/media_type") savePathPattern = "channel_media";
-  if (prefix === "media_datetime/chat_title") savePathPattern = "date_channel";
-
-  return {
-    ...defaultRule,
-    generateVideoCovers: config.generate_video_covers !== false,
-    mediaTypes: (config.media_types || defaultRule.mediaTypes).filter(
-      (t: string) =>
-        ["photo", "video", "document", "audio", "voice"].includes(t),
-    ),
-    savePathPattern,
-    autoSync: true,
-  };
+  return ruleFromSettings(config);
 }
 
 function botAccessFromConfig(config: Record<string, any>): BotAccessConfig {
@@ -255,69 +113,8 @@ function botAccessFromConfig(config: Record<string, any>): BotAccessConfig {
   };
 }
 
-function videoClassifierFromConfig(
-  config: Record<string, any>,
-): VideoClassifierConfig {
-  const vc = config.video_classifier || {};
-  return {
-    enable: vc.enable === true,
-    apiBase: vc.api_base || defaultVideoClassifier.apiBase,
-    apiKey: vc.api_key || "",
-    model: vc.model || defaultVideoClassifier.model,
-    maxFrames: Number(vc.max_frames) || defaultVideoClassifier.maxFrames,
-    narrativeFrames: Number(vc.narrative_frames) || defaultVideoClassifier.narrativeFrames,
-    timeoutSec: Number(vc.timeout) || defaultVideoClassifier.timeoutSec,
-    maxVideoSizeMb:
-      Number(vc.max_file_size_mb ?? vc.max_video_size_mb) ||
-      defaultVideoClassifier.maxVideoSizeMb,
-    minConfidence:
-      vc.min_confidence == null
-        ? defaultVideoClassifier.minConfidence
-        : Number(vc.min_confidence),
-    resourceTypes: Array.isArray(vc.resource_types)
-      ? vc.resource_types
-      : defaultVideoClassifier.resourceTypes,
-    transcribe: vc.transcribe === true,
-    shareSourceText: vc.share_source_text === true,
-    useSubtitles: vc.use_subtitles === true,
-    maxAudioSeconds:
-      Number(vc.max_audio_seconds) || defaultVideoClassifier.maxAudioSeconds,
-    organizeFolders: vc.organize_folders !== false,
-  };
-}
-
-function applyVideoClassifierConfig(
-  currentConfig: Record<string, any>,
-  vc: VideoClassifierConfig,
-): Record<string, any> {
-  return {
-    ...currentConfig,
-    video_classifier: {
-      ...currentConfig.video_classifier,
-      enable: vc.enable,
-      api_base: vc.apiBase.trim() || defaultVideoClassifier.apiBase,
-      api_key: vc.apiKey.trim(),
-      model: vc.model.trim() || defaultVideoClassifier.model,
-      max_frames: Number(vc.maxFrames) || defaultVideoClassifier.maxFrames,
-      narrative_frames: Number(vc.narrativeFrames) || defaultVideoClassifier.narrativeFrames,
-      timeout: Number(vc.timeoutSec) || defaultVideoClassifier.timeoutSec,
-      max_video_size_mb:
-        Number(vc.maxVideoSizeMb) || defaultVideoClassifier.maxVideoSizeMb,
-      max_file_size_mb:
-        Number(vc.maxVideoSizeMb) || defaultVideoClassifier.maxVideoSizeMb,
-      min_confidence: Number(vc.minConfidence),
-      resource_types: vc.resourceTypes,
-      transcribe: vc.transcribe,
-      share_source_text: vc.shareSourceText === true,
-      use_subtitles: vc.useSubtitles === true,
-      max_audio_seconds: vc.maxAudioSeconds,
-      organize_folders: vc.organizeFolders,
-    },
-  };
-}
-
 function botStatusFromConfig(config: Record<string, any>): BotStatusConfig {
-  const configuredMode = config.bot_startup_notification_mode;
+  const configuredMode = effectiveSetting(config, { path: "bot_startup_notification_mode", defaultValue: "off" });
   const mode =
     configuredMode === "admin" ||
     configuredMode === "status_chat" ||
@@ -327,39 +124,12 @@ function botStatusFromConfig(config: Record<string, any>): BotStatusConfig {
 
   return {
     startupNotificationMode: mode,
-    statusChatId: config.bot_status_chat_id
-      ? String(config.bot_status_chat_id)
-      : "",
+    statusChatId: String(effectiveSetting(config, { path: "bot_status_chat_id", defaultValue: "" }) ?? ""),
   };
 }
 
-function applyUiConfig(
-  currentConfig: Record<string, any>,
-  cloud: CloudStorageConfig,
-  rule: SyncRule,
-): Record<string, any> {
-  const next = { ...currentConfig };
-  next.media_types = rule.mediaTypes;
-  next.generate_video_covers = rule.generateVideoCovers;
-  next.upload_drive = {
-    ...(next.upload_drive || {}),
-    enable_upload_file: true,
-    upload_adapter: "webdav",
-    remote_dir: cloud.remoteDir,
-    webdav_url: cloud.url,
-    webdav_username: cloud.username,
-    webdav_password: cloud.password || "",
-  };
-
-  if (rule.savePathPattern === "channel_media") {
-    next.file_path_prefix = ["chat_title", "media_type"];
-  } else if (rule.savePathPattern === "date_channel") {
-    next.file_path_prefix = ["media_datetime", "chat_title"];
-  } else {
-    next.file_path_prefix = ["chat_title", "media_datetime"];
-  }
-
-  return next;
+function applyUiConfig(currentConfig: Record<string, any>, cloud: CloudStorageConfig, rule: SyncRule): Record<string, any> {
+  return applyUiSettings(currentConfig, cloud, rule);
 }
 
 function applyBotAccessConfig(
@@ -404,7 +174,7 @@ async function postJson<T>(url: string, body: unknown): Promise<T> {
   });
   const data = await response.json();
   if (!response.ok || data.success === false || data.status === "error") {
-    throw new Error(data.message || "Request failed");
+    throw new SettingsRequestError(data.message || "Request failed", Array.isArray(data.errors) ? data.errors : []);
   }
   return data;
 }
@@ -414,9 +184,10 @@ export default function App() {
     localStorage.getItem("tg_sync_theme") === "light" ? "light" : "dark",
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>(() => tabFromPath());
-  const [connection, setConnection] = useState<
-    "connecting" | "connected" | "reconnecting"
-  >("connecting");
+  const [taskFeed, setTaskFeed] = useState(initialTaskFeedState);
+  const taskFeedController = useRef<TaskFeedController | null>(null);
+  const [receiverNotice, setReceiverNotice] = useState("");
+  const { connection, liveTasks, terminalTasks } = taskFeed;
   const [version, setVersion] = useState("...");
   const [rawConfig, setRawConfig] = useState<Record<string, any>>({});
   const [cloudConfig, setCloudConfig] =
@@ -427,8 +198,6 @@ export default function App() {
   const [videoClassifier, setVideoClassifier] = useState<VideoClassifierConfig>(
     defaultVideoClassifier,
   );
-  const [liveTasks, setLiveTasks] = useState<SyncTask[]>([]);
-  const [terminalTasks, setTerminalTasks] = useState<SyncTask[]>([]);
   const [accounts, setAccounts] = useState<TelegramAccount[]>([]);
   const [sessionExists, setSessionExists] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
@@ -466,6 +235,7 @@ export default function App() {
   }, [statusMessage]);
 
   const applyAccountStatus = (accountStatus: BootstrapPayload["account"]) => {
+    setReceiverNotice(botReceiverConflictNotice(accountStatus.botReceiver?.pollError));
     const accountList = Array.isArray(accountStatus.accounts)
       ? accountStatus.accounts
       : [];
@@ -490,7 +260,11 @@ export default function App() {
       try {
         const text = document.getElementById("app-bootstrap")?.textContent;
         const candidate = text ? JSON.parse(text) : null;
-        if (candidate?.config && candidate?.account) initial = candidate;
+        if (candidate?.config && candidate?.account) {
+          initial = { ...candidate, config: publicSettingsConfig(publicModelBestConfig(candidate.config)) };
+          const embedded = document.getElementById("app-bootstrap");
+          if (embedded) embedded.textContent = ""; // Stale embedded secrets have no further purpose.
+        }
       } catch { /* Fall back to the authenticated endpoint. */ }
     }
     const payload = initial || await fetchBootstrap<BootstrapPayload>();
@@ -500,13 +274,14 @@ export default function App() {
         setBootstrapError("已显示服务器保存的数据，但浏览器后台接口未响应。为避免保存结果不明，暂时只读；可在 Chrome 中编辑，或刷新重试。");
       });
     }
+    const publicConfig = publicSettingsConfig(publicModelBestConfig(payload.config || {}));
     setVersion(payload.version);
-    setRawConfig(payload.config || {});
-    setCloudConfig(cloudFromConfig(payload.config || {}));
-    setSyncRule(ruleFromConfig(payload.config || {}));
-    setBotAccess(botAccessFromConfig(payload.config || {}));
-    setBotStatus(botStatusFromConfig(payload.config || {}));
-    setVideoClassifier(videoClassifierFromConfig(payload.config || {}));
+    setRawConfig(publicConfig);
+    setCloudConfig(cloudFromConfig(publicConfig));
+    setSyncRule(ruleFromConfig(publicConfig));
+    setBotAccess(botAccessFromConfig(publicConfig));
+    setBotStatus(botStatusFromConfig(publicConfig));
+    setVideoClassifier(videoClassifierFromConfig(effectiveSettingsConfig(publicConfig)));
     applyAccountStatus(payload.account);
     setBootstrapState("ready");
     } catch (error) {
@@ -532,54 +307,54 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const source = new EventSource("/stream");
-    source.onopen = () => setConnection("connected");
-    source.onmessage = (event) => {
-      let payload;
-      try {
-        payload = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      setConnection("connected");
-      if (payload.type !== "update") return;
-      if (Array.isArray(payload.tasks)) {
-        setLiveTasks(payload.tasks.map(taskFromBackend));
-      }
-      if (Array.isArray(payload.history)) {
-        setTerminalTasks(payload.history.map(taskFromBackend));
-      }
-    };
-    source.onerror = () => setConnection("reconnecting");
-    return () => source.close();
+    const controller = startTaskFeed({ onChange: setTaskFeed, polling: activeTab === "dashboard" });
+    taskFeedController.current = controller;
+    return () => { taskFeedController.current = null; controller.stop(); };
   }, []);
+
+  useEffect(() => {
+    taskFeedController.current?.setPolling(activeTab === "dashboard");
+  }, [activeTab]);
 
   const saveConfig = async (
     cloud: CloudStorageConfig,
     rule: SyncRule,
     statusConfig: BotStatusConfig,
     vcConfig?: VideoClassifierConfig,
-  ) => {
-    if (bootstrapState !== "ready" || !apiVerified) throw new Error("后台连接尚未验证，不能保存。请刷新重试或在 Chrome 中编辑。");
+    settingsDraft?: RawSettingsConfig,
+  ): Promise<SettingsSaveResult> => {
+    if (bootstrapState !== "ready" || !apiVerified) throw new Error("后台连接尚未验证，请刷新重试后保存。");
+    const base = settingsDraft || rawConfig;
     const nextVideoClassifier = vcConfig || videoClassifier;
-    const next = applyVideoClassifierConfig(
+    const next = preserveSettingsOverrides(base, applyVideoClassifierConfig(
       applyBotStatusConfig(
-        applyBotAccessConfig(applyUiConfig(rawConfig, cloud, rule), botAccess),
+        applyBotAccessConfig(applyUiConfig(base, cloud, rule), botAccessFromConfig(base)),
         statusConfig,
       ),
       nextVideoClassifier,
-    );
-    await postJson<{ status: string; message: string }>("/api/config", {
-      config: next,
-    });
-    setRawConfig(next);
-    setCloudConfig(cloud);
-    setSyncRule(rule);
-    setBotStatus(statusConfig);
-    setVideoClassifier(nextVideoClassifier);
+    ));
+    const errors = validateSettings(next);
+    if (errors.length) throw new SettingsRequestError("请修正配置字段后保存。", errors);
+    const result = await postJson<{
+      status: string;
+      message: string;
+      config?: RawSettingsConfig;
+      changed_fields?: string[];
+      restart_required?: string[] | boolean;
+    }>("/api/config", { config: settingsSubmission(next) });
+    if (!result.config) throw new Error("后台未返回确认后的公开配置，请重新加载核对保存结果。");
+    const savedConfig = publicSettingsConfig(publicModelBestConfig(result.config));
+    setRawConfig(savedConfig);
+    setCloudConfig(cloudFromConfig(savedConfig));
+    setSyncRule(ruleFromConfig(savedConfig));
+    setBotAccess(botAccessFromConfig(savedConfig));
+    setBotStatus(botStatusFromConfig(savedConfig));
+    setVideoClassifier(videoClassifierFromConfig(effectiveSettingsConfig(savedConfig)));
+    return { config: savedConfig, changed_fields: result.changed_fields, restart_required: result.restart_required };
   };
 
   const saveBotAccess = async (nextBotAccess: BotAccessConfig) => {
+    if (bootstrapState !== "ready" || !apiVerified) throw new Error("后台连接尚未验证，请刷新重试后保存。");
     const result = await postJson<{
       account: BootstrapPayload["account"];
       message?: string;
@@ -590,8 +365,13 @@ export default function App() {
     });
     applyAccountStatus(result.account);
     if (result.config) {
-      setRawConfig(result.config);
-      setBotAccess(botAccessFromConfig(result.config));
+      const publicConfig = publicSettingsConfig(publicModelBestConfig(result.config));
+      setRawConfig(publicConfig);
+      setCloudConfig(cloudFromConfig(publicConfig));
+      setSyncRule(ruleFromConfig(publicConfig));
+      setBotAccess(botAccessFromConfig(publicConfig));
+      setBotStatus(botStatusFromConfig(publicConfig));
+      setVideoClassifier(videoClassifierFromConfig(effectiveSettingsConfig(publicConfig)));
     }
     setStatusMessage(result.message || "配置已保存。");
   };
@@ -616,8 +396,7 @@ export default function App() {
         result.message || "云端异常文件已重置，任务已重新入队。",
       );
     } else if (action === "delete" || action === "delete_remote") {
-      setLiveTasks((current) => current.filter((task) => task.id !== id));
-      setTerminalTasks((current) => current.filter((task) => task.id !== id));
+      taskFeedController.current?.removeTask(id);
       setStatusMessage(
         result.message ||
           (action === "delete_remote"
@@ -876,6 +655,14 @@ export default function App() {
         {activeTab === "dashboard" && (
           <TaskTable
             tasks={tasks}
+            loading={taskFeed.loading}
+            hasSnapshot={taskFeed.hasSnapshot}
+            readOnly={taskFeed.readOnly}
+            loadError={taskFeed.error}
+            sourceInfo={taskFeed.sourceInfo}
+            lastUpdate={taskFeed.lastUpdate}
+            receiverNotice={receiverNotice}
+            onRetryLoad={() => taskFeedController.current?.refresh()}
             onPauseTask={(id) => handleTaskAction(id, "pause")}
             onResumeTask={(id) => handleTaskAction(id, "resume")}
             onResetUpload={(id) => handleTaskAction(id, "reset_upload")}
@@ -893,19 +680,24 @@ export default function App() {
           </section>
         )}
         {activeTab === "config" && bootstrapState === "ready" && (
-          <div>
-          {!apiVerified && <p role="status" style={{padding: "12px 24px"}}>{bootstrapError || "配置已读取，正在验证后台连接；验证完成前只读。"}</p>}
-          <fieldset disabled={!apiVerified} style={{border: 0, margin: 0, padding: 0, minWidth: 0}}>
-          <ConfigPanel
-            config={cloudConfig}
-            rule={syncRule}
-            statusConfig={botStatus}
-            vcConfig={videoClassifier}
-            onSaveConfig={setCloudConfig}
-            onSaveRule={setSyncRule}
-            onSaveAll={saveConfig}
-          />
-          </fieldset>
+          <div className="config-workspace">
+            {!apiVerified && (
+              <p role="status" className="config-connection-notice">
+                {bootstrapError || "配置已读取，正在验证后台连接；验证完成前只读。"}
+              </p>
+            )}
+            <ConfigPanel
+              config={cloudConfig}
+              rawConfig={rawConfig}
+              rule={syncRule}
+              statusConfig={botStatus}
+              vcConfig={videoClassifier}
+              readOnly={!apiVerified}
+              onSaveConfig={setCloudConfig}
+              onSaveRule={setSyncRule}
+              onSaveAll={saveConfig}
+              onOpenAccounts={() => navigate("accounts")}
+            />
           </div>
         )}
         {activeTab === "accounts" && bootstrapState === "ready" && (

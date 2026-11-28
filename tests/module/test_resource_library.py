@@ -313,7 +313,7 @@ class JobsTest(unittest.TestCase):
         self.addCleanup(self.jobs.executor.shutdown, wait=True)
 
     def test_duplicate_jobs_and_capacity_are_bounded(self):
-        config = {"enable": True, "api_key": "test-only"}
+        config = {"enable": True, "api_key": "test-only", "api_base": "https://api.modelbest.ai/v1"}
         with mock.patch.object(self.jobs.executor, "submit") as submit:
             for key in ("one", "one", "two"):
                 self.jobs.submit(
@@ -346,6 +346,7 @@ class JobsTest(unittest.TestCase):
                     {
                         "enable": True,
                         "api_key": "test-only",
+                        "api_base": "https://api.modelbest.ai/v1",
                         "resource_types": ["document"],
                     },
                     mock.Mock(),
@@ -353,7 +354,7 @@ class JobsTest(unittest.TestCase):
             submit.assert_not_called()
 
     def test_summary_only_requires_confirmed_video_before_any_download(self):
-        config = {"enable": True, "api_key": "fixture"}
+        config = {"enable": True, "api_key": "fixture", "api_base": "https://api.modelbest.ai/v1"}
         for resource in (entry("image.jpg", kind="image"), entry("video.mp4", status="needs_review")):
             with mock.patch.object(self.jobs.executor, "submit") as submit:
                 with self.assertRaises(ValueError):
@@ -361,7 +362,7 @@ class JobsTest(unittest.TestCase):
                 submit.assert_not_called()
 
     def test_summary_mode_is_preserved_at_worker_boundary(self):
-        config = {"enable": True, "api_key": "fixture"}
+        config = {"enable": True, "api_key": "fixture", "api_base": "https://api.modelbest.ai/v1"}
         with mock.patch.object(self.jobs.executor, "submit") as submit:
             self.jobs.submit("one", entry("video.mp4"), "https://fixture.invalid", None, config, mock.Mock(), mode="summary")
         self.assertEqual("summary", submit.call_args.kwargs["mode"])
@@ -393,7 +394,11 @@ class JobsTest(unittest.TestCase):
             )
         self.assertEqual("done", self.jobs.status("one")["status"])
         self.assertEqual("one.mp4", analyze.call_args.kwargs["resource_name"])
-        self.assertEqual("medium", analyze.call_args.kwargs["reasoning_effort"])
+        self.assertEqual("https://api.modelbest.ai/v1", analyze.call_args.kwargs["api_base"])
+        self.assertEqual("MiniCPM-V-4.7-35B-A3B", analyze.call_args.kwargs["model"])
+        self.assertEqual("MiniCPM5-2B", analyze.call_args.kwargs["text_model"])
+        self.assertNotIn("reasoning_effort", analyze.call_args.kwargs)
+        self.assertFalse(analyze.call_args.kwargs["transcribe"])
         store.put.assert_called_once()
         self.assertFalse(Path(analyze.call_args.args[0]).exists())
 

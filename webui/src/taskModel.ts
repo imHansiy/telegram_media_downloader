@@ -19,11 +19,11 @@ export interface BackendTaskState {
 
 export function statusFromBackendState(item: BackendTaskState): SyncTask['status'] {
   // 本机完整、仅云盘失败：与普通下载失败区分，便于只重传。
-  if (item.state === 'upload_failed' || item.status === '上传失败') return 'upload_failed';
-  if (item.state === 'failed' || item.status === '失败') return 'failed';
+  if (item.phase === 'upload_failed' || item.state === 'upload_failed' || item.status === '上传失败') return 'upload_failed';
+  if (item.phase === 'failed' || item.state === 'failed' || item.status === '失败') return 'failed';
   // 终态优先于数值进度；完成记录的上传进度也是 100%，不能再次判成上传中。
-  if (item.state === 'finished' || item.status === '已完成') return 'completed';
-  if (item.state === 'paused' || item.status === '已暂停') return 'paused';
+  if (item.phase === 'completed' || item.state === 'completed' || item.state === 'finished' || item.status === '已完成') return 'completed';
+  if (item.phase === 'paused' || item.state === 'paused' || item.status === '已暂停') return 'paused';
   if (['analyzing', 'waiting_upload', 'finalizing'].includes(item.phase || '')) return 'syncing';
   if (item.phase === 'uploading') return 'uploading';
   if (item.phase === 'downloading') return 'downloading';
@@ -70,7 +70,8 @@ export function buildDashboardTasks(
       if (left.status === 'upload_failed') return -1;
       if (right.status === 'upload_failed') return 1;
     }
-    return Date.parse(right.createdAt) - Date.parse(left.createdAt);
+    const leftTime = Date.parse(left.createdAt), rightTime = Date.parse(right.createdAt);
+    return (Number.isFinite(rightTime) ? rightTime : 0) - (Number.isFinite(leftTime) ? leftTime : 0);
   });
 }
 

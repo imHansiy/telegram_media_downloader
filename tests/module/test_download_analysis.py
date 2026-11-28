@@ -112,7 +112,7 @@ class DownloadAnalysisTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("证据不足", self.record["ai_summary"])
         self.assertEqual([], self.record["ai_tags"])
 
-    async def test_reasoning_policy_changes_invalidate_analysis_cache(self):
+    async def test_modelbest_models_change_cache_but_retired_effort_does_not(self):
         self.app.video_classifier_config["reasoning_effort"] = "low"
         with mock.patch.object(
             downloader,
@@ -121,13 +121,20 @@ class DownloadAnalysisTest(unittest.IsolatedAsyncioTestCase):
             return_value=self.result,
         ) as analyze:
             await self.apply()
-            self.assertEqual("low", analyze.call_args.kwargs.get("reasoning_effort"))
-            await self.apply()
-            self.assertEqual(1, analyze.await_count)
+            self.assertEqual("https://api.modelbest.ai/v1", analyze.call_args.kwargs["api_base"])
+            self.assertEqual("MiniCPM5-2B", analyze.call_args.kwargs["text_model"])
+            self.assertNotIn("reasoning_effort", analyze.call_args.kwargs)
             self.app.video_classifier_config["reasoning_effort"] = "high"
             await self.apply()
+            self.assertEqual(1, analyze.await_count)
+            self.app.video_classifier_config["model"] = "MiniCPM-V-4.7-1B"
+            await self.apply()
             self.assertEqual(2, analyze.await_count)
-            self.assertEqual("high", analyze.call_args.kwargs.get("reasoning_effort"))
+            self.assertEqual("MiniCPM-V-4.7-1B", analyze.call_args.kwargs["model"])
+            self.app.video_classifier_config["text_model"] = "MiniCPM5-1B"
+            await self.apply()
+            self.assertEqual(3, analyze.await_count)
+            self.assertEqual("MiniCPM5-1B", analyze.call_args.kwargs["text_model"])
 
     async def test_source_is_saved_when_analysis_is_disabled(self):
         self.message.caption = "原始说明\n#示例"

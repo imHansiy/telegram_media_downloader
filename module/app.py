@@ -1,6 +1,7 @@
 """Application module"""
 
 import asyncio
+import copy
 import os
 import time
 from asyncio import Lock
@@ -18,6 +19,7 @@ from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.db import db
 from module.filter import Filter
 from module.language import Language, set_language
+from module.modelbest import normalize_modelbest_config
 from module.profiles import update_profile
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
@@ -433,8 +435,12 @@ class Application:
         self.download_filter = Filter()
         self.is_running = True
 
-        # Load environment variables from .env file
+        # Keep database settings separate from the private recognition provider key.
         load_dotenv()
+        load_dotenv(
+            os.path.join(os.path.dirname(os.path.dirname(__file__)), "modelbest.env"),
+            override=False,
+        )
 
         self.total_download_task = 0
 
@@ -550,66 +556,50 @@ class Application:
         self.generate_video_covers = _config.get("generate_video_covers", True) is not False
 
         # option
-        if _config.get("proxy"):
-            self.proxy = _config["proxy"]
-        if _config.get("restart_program"):
+        if "proxy" in _config:
+            self.proxy = copy.deepcopy(_config.get("proxy") or {})
+        if "restart_program" in _config:
             self.restart_program = _config["restart_program"]
-        if _config.get("file_path_prefix"):
-            self.file_path_prefix = _config["file_path_prefix"]
+        if _config.get("file_path_prefix") is not None:
+            self.file_path_prefix = copy.deepcopy(_config["file_path_prefix"])
         if isinstance(_config.get("video_classifier"), dict):
-            self.video_classifier_config = _config["video_classifier"]
-        if _config.get("file_name_prefix"):
-            self.file_name_prefix = _config["file_name_prefix"]
+            self.video_classifier_config = normalize_modelbest_config(
+                _config["video_classifier"]
+            )
+            self.config["video_classifier"] = self.video_classifier_config
+        if _config.get("file_name_prefix") is not None:
+            self.file_name_prefix = copy.deepcopy(_config["file_name_prefix"])
 
         if _config.get("upload_drive"):
             upload_drive_config = _config["upload_drive"]
-            if upload_drive_config.get("enable_upload_file"):
-                self.cloud_drive_config.enable_upload_file = upload_drive_config[
-                    "enable_upload_file"
-                ]
-
-            if upload_drive_config.get("rclone_path"):
-                self.cloud_drive_config.rclone_path = upload_drive_config["rclone_path"]
-
-            if upload_drive_config.get("remote_dir"):
-                self.cloud_drive_config.remote_dir = upload_drive_config["remote_dir"]
-
-            if upload_drive_config.get("before_upload_file_zip"):
-                self.cloud_drive_config.before_upload_file_zip = upload_drive_config[
-                    "before_upload_file_zip"
-                ]
-
-            if upload_drive_config.get("after_upload_file_delete"):
-                self.cloud_drive_config.after_upload_file_delete = upload_drive_config[
-                    "after_upload_file_delete"
-                ]
-
-            if upload_drive_config.get("upload_adapter"):
-                self.cloud_drive_config.upload_adapter = upload_drive_config[
-                    "upload_adapter"
-                ]
-
-            if upload_drive_config.get("webdav_url"):
-                self.cloud_drive_config.webdav_url = upload_drive_config["webdav_url"]
-
-            if upload_drive_config.get("webdav_username"):
-                self.cloud_drive_config.webdav_username = upload_drive_config[
-                    "webdav_username"
-                ]
-
-            if upload_drive_config.get("webdav_password"):
-                self.cloud_drive_config.webdav_password = upload_drive_config[
-                    "webdav_password"
-                ]
+            previous_drive = self.cloud_drive_config
+            names = (
+                "enable_upload_file", "before_upload_file_zip",
+                "after_upload_file_delete", "rclone_path", "remote_dir",
+                "upload_adapter", "webdav_url", "webdav_username", "webdav_password",
+            )
+            values = {
+                name: upload_drive_config.get(name, getattr(previous_drive, name))
+                for name in names
+            }
+            # Replace the options object rather than changing credentials underneath
+            # an upload that already holds the old object. No adapter login is run here.
+            next_drive = CloudDriveConfig(**values)
+            connection_names = (
+                "upload_adapter", "rclone_path", "remote_dir", "webdav_url",
+                "webdav_username", "webdav_password",
+            )
+            if all(getattr(previous_drive, name) == values[name] for name in connection_names):
+                next_drive.dir_cache = previous_drive.dir_cache
+                next_drive.aligo = previous_drive.aligo
+            next_drive.total_upload_success_file_count = previous_drive.total_upload_success_file_count
+            self.cloud_drive_config = next_drive
         else:
-            # 配置不再包含云盘段时立即关闭旧上传目标，避免热更新后继续使用残留凭据。
             self.cloud_drive_config = CloudDriveConfig()
 
         self.file_name_prefix_split = _config.get(
             "file_name_prefix_split", self.file_name_prefix_split
         )
-        self.web_host = _config.get("web_host", self.web_host)
-        self.web_port = _config.get("web_port", self.web_port)
 
         # TODO: add check if expression exist syntax error
 
@@ -626,7 +616,7 @@ class Application:
         language = _config.get("language", "EN")
 
         try:
-            self.language = Language[language.upper()]
+            self.set_language(Language[language.upper()])
         except KeyError:
             pass
 
@@ -747,8 +737,11 @@ class Application:
                 yaml.comments.CommentedSeq,
             )
 
-        if _config.get("group_add_advertisement"):
-            self.group_add_advertisement = _config["group_add_advertisement"]
+        if "group_add_advertisement" in _config:
+            self.group_add_advertisement = {
+                int(key) if isinstance(key, str) and key.lstrip("-").isdigit() else key: value
+                for key, value in (_config.get("group_add_advertisement") or {}).items()
+            }
         try:
             date = datetime(2023, 10, 31)
             date.strftime(self.date_format)
@@ -764,22 +757,29 @@ class Application:
             except ValueError:
                 pass
 
-        if _config.get("chat"):
-            chat = _config["chat"]
+        if "chat" in _config:
+            chat = _config.get("chat") or []
+            previous_chats = {
+                str(key): value for key, value in self.chat_download_config.items()
+            }
+            next_chats = {}
             for item in chat:
                 if "chat_id" in item:
-                    self.chat_download_config[item["chat_id"]] = ChatDownloadConfig()
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].last_read_message_id = item.get("last_read_message_id", 0)
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].download_filter = item.get("download_filter", "")
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].upload_telegram_chat_id = item.get(
-                        "upload_telegram_chat_id", None
-                    )
+                    chat_id = item["chat_id"]
+                    download_config = previous_chats.get(str(chat_id))
+                    if download_config is None:
+                        download_config = ChatDownloadConfig()
+                        download_config.last_read_message_id = item.get("last_read_message_id", 0)
+                        if str(_config.get("chat_id")) == str(chat_id):
+                            self._chat_id = chat_id
+                            download_config.ids_to_retry = copy.deepcopy(_config.get("ids_to_retry") or [])
+                            download_config.ids_to_retry_dict = {value: True for value in download_config.ids_to_retry}
+                    # Existing cursors, retry lists and TaskNode ownership are runtime
+                    # state: an ordinary settings refresh must not restart them.
+                    download_config.download_filter = item.get("download_filter", "")
+                    download_config.upload_telegram_chat_id = item.get("upload_telegram_chat_id")
+                    next_chats[chat_id] = download_config
+            self.chat_download_config = next_chats
         elif _config.get("chat_id"):
             # Compatible with lower versions
             self._chat_id = _config["chat_id"]
@@ -1015,12 +1015,10 @@ class Application:
         immediate: bool
             If update config immediate,default True
         """
-        # TODO: fix this not exist chat
-        if not self.app_data.get("chat") and self.config.get("chat"):
-            self.app_data["chat"] = [
-                {"chat_id": i} for i in range(0, len(self.config["chat"]))
-            ]
-        idx = 0
+        # Match progress by chat identity, not by settings-page row order. Keep
+        # data for removed rules so a preference edit cannot erase retry history.
+        if not isinstance(self.app_data.get("chat"), list):
+            self.app_data["chat"] = []
         # pylint: disable = R1733
         for key, value in self.chat_download_config.items():
             # pylint: disable = W0201
@@ -1041,19 +1039,25 @@ class Application:
 
             self.chat_download_config[key].ids_to_retry = list(unfinished_ids)
 
-            if idx >= len(self.app_data["chat"]):
-                self.app_data["chat"].append({})
-
             if value.finish_task:
-                self.config["chat"][idx]["last_read_message_id"] = (
-                    value.last_read_message_id + 1
-                )
+                for rule in self.config.get("chat", []):
+                    if str(rule.get("chat_id")) == str(key):
+                        rule["last_read_message_id"] = max(
+                            rule.get("last_read_message_id", 0), value.last_read_message_id + 1
+                        )
+                        break
+            progress = next(
+                (row for row in self.app_data["chat"] if isinstance(row, dict) and str(row.get("chat_id")) == str(key)),
+                None,
+            )
+            if progress is None:
+                progress = {"chat_id": key}
+                self.app_data["chat"].append(progress)
+            progress["chat_id"] = key
+            progress["ids_to_retry"] = value.ids_to_retry
 
-            self.app_data["chat"][idx]["chat_id"] = key
-            self.app_data["chat"][idx]["ids_to_retry"] = value.ids_to_retry
-            idx += 1
-
-        self.config["save_path"] = self.save_path
+        if "SAVE_PATH" not in os.environ:
+            self.config["save_path"] = self.save_path
         self.config["generate_video_covers"] = self.generate_video_covers
         self.config["file_path_prefix"] = self.file_path_prefix
         if self.video_classifier_config:
@@ -1061,10 +1065,10 @@ class Application:
         self.config["allowed_user_ids"] = self.allowed_user_ids
         self.config["bot_download_access_mode"] = self.bot_download_access_mode
         self.config["bot_allow_public_download"] = self.bot_allow_public_download
-        self.config["bot_startup_notification_mode"] = (
-            self.bot_startup_notification_mode
-        )
-        self.config["bot_status_chat_id"] = self.bot_status_chat_id
+        if not _clean_config_value(os.getenv("BOT_STARTUP_NOTIFICATION_MODE", "")):
+            self.config["bot_startup_notification_mode"] = self.bot_startup_notification_mode
+        if not _clean_config_value(os.getenv("BOT_STATUS_CHAT_ID", "")):
+            self.config["bot_status_chat_id"] = self.bot_status_chat_id
 
         if self.config.get("ids_to_retry"):
             self.config.pop("ids_to_retry")

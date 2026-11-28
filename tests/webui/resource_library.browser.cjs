@@ -451,7 +451,7 @@ const server = http.createServer((req, res) => {
     await settingsNav
       .getByRole("button", { name: "资源分析", exact: true })
       .click();
-    await page.getByLabel("模型名称", { exact: true }).fill("fixture-model");
+    await page.getByLabel("视觉模型", { exact: true }).selectOption("MiniCPM-V-4.7-1B");
     await page.getByLabel("分类置信度阈值", { exact: false }).fill("1.5");
     await settingsNav
       .getByRole("button", { name: "云盘连接", exact: true })
@@ -495,7 +495,10 @@ const server = http.createServer((req, res) => {
       fixtureConfig.upload_drive.webdav_url,
       "https://changed.invalid/dav",
     );
-    assert.equal(fixtureConfig.video_classifier.model, "fixture-model");
+    assert.equal(fixtureConfig.video_classifier.provider, "modelbest");
+    assert.equal(fixtureConfig.video_classifier.model, "MiniCPM-V-4.7-1B");
+    assert.equal(fixtureConfig.video_classifier.text_model, "MiniCPM5-2B");
+    assert.equal(fixtureConfig.video_classifier.transcribe, false);
     assert.equal(fixtureConfig.video_classifier.share_source_text, false, "saving unrelated settings must not opt in to publisher uploads");
     assert.equal(fixtureConfig.video_classifier.use_subtitles, false, "saving unrelated settings must not opt in to subtitle uploads");
     assert.equal(

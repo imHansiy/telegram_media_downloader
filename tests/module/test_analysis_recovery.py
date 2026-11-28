@@ -296,19 +296,26 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         port = site._server.sockets[0].getsockname()[1]
         try:
             async with aiohttp.ClientSession() as session:
-                client = CompletionClient(
-                    session, "fixture", f"http://127.0.0.1:{port}", "fixture"
-                )
-                result = _base_result("image")
-                value = await _complete_stage(
-                    client,
-                    "synthetic",
-                    self.evidence,
-                    "classification",
-                    result,
-                    0.15,
-                    lambda stage: None,
-                )
+                original_post = session.post
+
+                def fixture_post(url, **kwargs):
+                    self.assertEqual(
+                        "https://api.modelbest.ai/v1/chat/completions", url
+                    )
+                    return original_post(
+                        f"http://127.0.0.1:{port}/chat/completions", **kwargs
+                    )
+
+                with mock.patch.object(session, "post", side_effect=fixture_post):
+                    client = CompletionClient(
+                        session, "fixture", "https://api.modelbest.ai/v1",
+                        "MiniCPM-V-4.7-35B-A3B"
+                    )
+                    result = _base_result("image")
+                    value = await _complete_stage(
+                        client, "synthetic", self.evidence, "classification", result,
+                        0.15, lambda stage: None,
+                    )
                 self.assertEqual({"ok": True}, value)
                 self.assertEqual(2, calls)
                 self.assertEqual(

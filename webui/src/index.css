@@ -1454,6 +1454,27 @@ dd {
   margin: 10px 32px;
 }
 
+/* Keep the API-status notice and form inside the bounded workspace. */
+.config-workspace {
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.config-connection-notice {
+  flex-shrink: 0;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--muted);
+}
+.config-workspace > .settings-workspace {
+  flex: 1;
+  height: auto;
+}
+
 /* Settings: persistent local draft across sections and a single honest save action. */
 .settings-workspace {
   height: 100%;
@@ -2635,5 +2656,425 @@ dd {
   }
   .settings-navigation .category-link svg {
     display: none;
+  }
+}
+
+/* Connection details are available on demand, not a permanent task banner. */
+.task-connection-diagnostics {
+  flex-shrink: 0;
+  padding: 0 32px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+.task-connection-diagnostics > summary {
+  padding: 10px 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+}
+.task-connection-diagnostics > .notice {
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+  .task-connection-diagnostics {
+    padding: 0 18px;
+  }
+}
+
+/* Eight settings sections still use the original bounded height chain. */
+.settings-navigation {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.settings-navigation .category-link,
+.settings-navigation .library-nav-heading {
+  flex-shrink: 0;
+}
+.additional-settings-fields textarea,
+.settings-json-editor {
+  width: 100%;
+  min-width: 0;
+  resize: vertical;
+  min-height: 88px;
+}
+.settings-json-editor {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.additional-settings-fields .toggle-row {
+  height: 100%;
+}
+.secret-setting-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12px;
+}
+.secret-setting-status small {
+  flex: 1;
+  min-width: 160px;
+}
+.settings-section .notice {
+  overflow-wrap: anywhere;
+}
+.settings-savebar [aria-live] {
+  min-width: 0;
+  max-height: 74px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+.settings-main input:disabled,
+.settings-main textarea:disabled,
+.settings-main select:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+@media (max-width: 700px) {
+  .settings-navigation {
+    flex-shrink: 0;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+  }
+  .settings-navigation .category-link {
+    width: auto;
+    flex: 0 0 auto;
+  }
+  .settings-navigation .library-nav-heading {
+    display: none;
+  }
+  .settings-savebar [aria-live] {
+    max-height: 60px;
+  }
+}
+
+/* Selection helpers stay within the existing settings scroll/fieldset layout. */
+.settings-main .setting-selector,
+.settings-main .setting-custom-value,
+.settings-main .setting-token-editor,
+.settings-main .setting-retained-formats,
+.settings-main .setting-format-custom {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+.settings-main .setting-custom-value > label,
+.settings-main .setting-format-custom > label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+.settings-main .setting-token-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.settings-main .setting-token-position {
+  flex: 0 0 22px;
+  color: var(--muted);
+  text-align: center;
+  font-size: 12px;
+}
+.settings-main .setting-token-row > select {
+  flex: 1;
+  min-width: 0;
+}
+.settings-main .setting-token-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.settings-main .setting-token-actions .button,
+.settings-main .setting-retained-format .button {
+  min-height: 36px;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.settings-main .setting-token-add {
+  align-self: flex-start;
+}
+.settings-main .setting-format-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.settings-main .setting-format-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+}
+.settings-main .setting-format-choice.chosen {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+.settings-main .setting-format-choice input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  min-height: 18px !important;
+  margin: 2px 0 0;
+  flex: 0 0 18px;
+}
+.settings-main .setting-format-choice span {
+  min-width: 0;
+}
+.settings-main .setting-format-choice strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 550;
+}
+.settings-main .setting-format-choice code,
+.settings-main .setting-retained-format code {
+  display: block;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.settings-main .setting-retained-format,
+.settings-main .setting-format-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.settings-main .setting-retained-format code,
+.settings-main .setting-format-custom-row input {
+  flex: 1;
+  min-width: 0;
+}
+.settings-main .setting-retained-format .button,
+.settings-main .setting-format-custom-row .button {
+  flex-shrink: 0;
+}
+.settings-main .setting-empty-selection {
+  color: var(--amber);
+}
+@media (max-width: 700px) {
+  .settings-main .setting-format-options {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 480px) {
+  .settings-main .setting-token-row {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr);
+  }
+  .settings-main .setting-token-actions {
+    grid-column: 2;
+  }
+  .settings-main .setting-format-options {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-main .setting-format-custom-row {
+    flex-wrap: wrap;
+  }
+  .settings-main .setting-format-custom-row input {
+    flex-basis: 180px;
+  }
+}
+
+/* Batch controls live in the existing task scroller; the footer stays outside. */
+.task-heading-actions {
+  justify-content: flex-end;
+  flex-shrink: 0;
+}
+.task-bulk-panel {
+  min-width: 0;
+  padding: 14px 28px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-soft);
+}
+.task-bulk-selection,
+.task-bulk-progress-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+.task-bulk-selection > strong {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.task-bulk-panel .button-row {
+  min-width: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.task-bulk-panel .button {
+  max-width: 100%;
+  min-height: 36px;
+  padding: 7px 11px;
+  font-size: 13px;
+  white-space: normal;
+}
+.task-bulk-actions {
+  margin-top: 12px;
+}
+.task-bulk-count {
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: var(--surface-hover);
+  color: var(--muted);
+}
+.task-bulk-hint {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+  margin-top: 8px;
+  overflow-wrap: anywhere;
+}
+.task-selection-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 24px;
+  min-height: 28px;
+  cursor: pointer;
+}
+.task-selection-control input {
+  margin: 0;
+}
+.task-selection-control input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.task-record.task-selected {
+  background: var(--accent-bg);
+}
+.task-bulk-progress {
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.task-bulk-progress-heading {
+  margin-bottom: 5px;
+}
+.task-bulk-success {
+  border-color: var(--green);
+}
+.task-bulk-success .task-bulk-progress-heading > strong {
+  color: var(--green);
+}
+.task-bulk-results {
+  max-height: min(24dvh, 180px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 10px;
+}
+.task-bulk-results ul,
+.task-bulk-confirm-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.task-bulk-results li,
+.task-bulk-confirm-list li {
+  display: grid;
+  gap: 3px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.task-bulk-results li > strong,
+.task-bulk-confirm-list li > strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.task-bulk-results li > small,
+.task-bulk-confirm-list li > small {
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+.task-bulk-results li > span,
+.task-bulk-confirm-list li > span {
+  font-size: 12px;
+}
+.task-bulk-results [data-bulk-failures] li > span {
+  color: var(--red);
+}
+.task-bulk-confirm-list {
+  max-height: min(32dvh, 280px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 16px 0;
+  background: var(--surface-soft);
+}
+.task-bulk-remote-option {
+  margin: 16px 0 10px;
+  align-items: flex-start;
+  overflow-wrap: anywhere;
+}
+.task-bulk-remote-option input {
+  margin-top: 3px;
+}
+@media (max-width: 700px) {
+  .task-workspace .page-heading {
+    flex-wrap: wrap;
+  }
+  .task-heading-actions {
+    gap: 6px;
+  }
+  .task-heading-actions .button {
+    font-size: 12px;
+    padding: 8px 10px;
+    gap: 5px;
+  }
+  .task-heading-actions .button svg {
+    display: none;
+  }
+  .task-bulk-panel {
+    padding: 12px 18px;
+  }
+  .task-bulk-panel .button-row {
+    gap: 6px;
+  }
+  .task-selection-mode .task-file {
+    gap: 8px;
+  }
+}
+@media (max-width: 420px) {
+  .task-workspace .filter-tabs {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
+  .task-selection-mode .task-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .task-selection-mode .task-file .resource-meta span:first-child {
+    max-width: 100%;
+  }
+  .task-workspace .table-footer {
+    flex-wrap: wrap;
+  }
+  .task-workspace .table-footer .button-row {
+    margin-left: auto;
   }
 }

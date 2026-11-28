@@ -1,69 +1,133 @@
-"""Model-specific request policy at the actual HTTP boundary, synthetic only."""
+"""ModelBest request policy at the HTTP boundary; mocked transport only."""
 
 import json
 import unittest
 from unittest import mock
 
+from module.modelbest import DEFAULT_API_BASE, DEFAULT_MODEL, DEFAULT_TEXT_MODEL
 from module.resource_analysis.evidence import Evidence
-from module.resource_analysis.service import CompletionClient, analyze_resource, ModelError
+from module.resource_analysis.service import (
+    CompletionClient,
+    ModelError,
+    SYSTEM_PROMPT,
+    _complete_stage,
+    analyze_resource,
+)
 from tests.module.test_analysis_recovery import Response
 from tests.module.test_resource_analysis import ScriptedModel
 
 
 class RequestPolicyTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(mock.patch.dict("os.environ", {"MODELBEST_API_KEY": ""}, clear=True))
         self.evidence = Evidence("image", images=["fixture"], sources=["image"])
         self.session = mock.Mock()
         self.session.post.return_value = Response(
             data={"choices": [{"message": {"content": '{"ok": true}'}}]}
         )
 
-    async def test_grok_46_archival_requests_use_explicit_low_effort(self):
-        client = CompletionClient(
-            self.session, "fixture", "https://fixture.invalid", "grok-4.6"
+    def client(self, **options):
+        return CompletionClient(
+            self.session, "fixture-key", DEFAULT_API_BASE, DEFAULT_MODEL, **options
         )
+
+    async def test_visual_requests_use_the_official_model_and_disable_thinking(self):
+        client = self.client()
         await client("classification", self.evidence)
         await client("details", self.evidence)
         for request in self.session.post.call_args_list:
             payload = request.kwargs["json"]
-            self.assertEqual("grok-4.6", payload["model"])
-            self.assertEqual("low", payload.get("reasoning_effort"))
+            self.assertEqual(DEFAULT_API_BASE + "/chat/completions", request.args[0])
+            self.assertEqual(DEFAULT_MODEL, payload["model"])
             self.assertEqual(0, payload["temperature"])
-            self.assertEqual(
-                "fixture", payload["messages"][1]["content"][1]["image_url"]["url"]
-            )
+            self.assertFalse(payload["stream"])
+            self.assertEqual({"enable_thinking": False}, payload["chat_template_kwargs"])
+            self.assertNotIn("reasoning_effort", payload)
+            self.assertNotIn("response_format", payload)
+            self.assertNotIn("json_schema", payload)
+            self.assertEqual(SYSTEM_PROMPT, payload["messages"][0]["content"])
+            self.assertEqual("fixture", payload["messages"][1]["content"][1]["image_url"]["url"])
+            self.assertEqual("Bearer fixture-key", request.kwargs["headers"]["Authorization"])
+            self.assertEqual("application/json", request.kwargs["headers"]["Content-Type"])
+            self.assertFalse(request.kwargs["allow_redirects"])
 
-    async def test_grok_46_requests_well_formed_json_without_changing_the_model(self):
-        await CompletionClient(self.session, "fixture", "https://fixture.invalid", "grok-4.6")("prompt", self.evidence)
+    async def test_text_requests_use_a_string_and_no_unverified_thinking_options(self):
+        evidence = Evidence("document", text="finite fixture text", sources=["document_text"])
+        await self.client()("text-only prompt", evidence)
         payload = self.session.post.call_args.kwargs["json"]
-        self.assertEqual({"type": "json_object"}, payload.get("response_format"))
-        self.assertEqual("grok-4.6", payload["model"])
+        self.assertEqual(DEFAULT_TEXT_MODEL, payload["model"])
+        self.assertEqual("text-only prompt", payload["messages"][1]["content"])
+        self.assertNotIn("chat_template_kwargs", payload)
+        self.assertNotIn("reasoning_effort", payload)
+        self.assertNotIn("response_format", payload)
 
-    async def test_narrative_schema_is_requested_and_locally_enforced(self):
-        self.evidence.output_schema = {"type": "object", "properties": {
-            "activity": {"type": "string", "enum": ["intimacy", "conversation"]}},
-            "required": ["activity"], "additionalProperties": False}
-        self.session.post.return_value = Response(data={"choices": [{"message": {"content": '{"activity":"intimacy"}'}}]})
-        client = CompletionClient(self.session, "fixture", "https://fixture.invalid", "grok-4.6")
-        await client("narrative", self.evidence)
-        self.assertEqual("json_schema", self.session.post.call_args.kwargs["json"]["response_format"]["type"])
+    async def test_explicit_modelbest_vision_and_text_variants_are_preserved(self):
+        client = CompletionClient(
+            self.session, "fixture-key", DEFAULT_API_BASE,
+            "MiniCPM-V-4.7-1B", text_model="MiniCPM5-1B",
+        )
+        await client("visual", self.evidence)
+        await client("text", Evidence("video", text="validated event ledger"))
+        payloads = [call.kwargs["json"] for call in self.session.post.call_args_list]
+        self.assertEqual(["MiniCPM-V-4.7-1B", "MiniCPM5-1B"], [row["model"] for row in payloads])
+        self.assertEqual(["vision", "text"], [row["input_kind"] for row in client.diagnostics()["model_requests"]])
+
+    async def test_retired_routing_is_normalized_and_legacy_key_is_not_forwarded(self):
+        for base in ("https://fixture.invalid/v1", "https://api.openai.com/v1"):
+            with self.subTest(base=base):
+                client = CompletionClient(self.session, "PRIVATE_LEGACY_KEY", base, "grok-4.6")
+                await client("visual", self.evidence)
+                request = self.session.post.call_args
+                self.assertEqual(DEFAULT_API_BASE + "/chat/completions", request.args[0])
+                self.assertEqual(DEFAULT_MODEL, request.kwargs["json"]["model"])
+                self.assertNotIn("PRIVATE", request.kwargs["headers"]["Authorization"])
+                self.assertNotIn("PRIVATE", json.dumps(client.diagnostics()))
+
+    async def test_only_modelbest_environment_key_replaces_a_retired_key(self):
+        with mock.patch.dict("os.environ", {"MODELBEST_API_KEY": "fixture-modelbest-env", "OPENAI_API_KEY": "PRIVATE_OPENAI_KEY"}):
+            client = CompletionClient(self.session, "PRIVATE_LEGACY_KEY", "https://fixture.invalid", "grok-4.6")
+            await client("visual", self.evidence)
+        self.assertEqual("Bearer fixture-modelbest-env", self.session.post.call_args.kwargs["headers"]["Authorization"])
+        self.assertNotIn("PRIVATE", str(self.session.post.call_args))
+
+    async def test_legacy_effort_values_are_ignored_not_transmitted_or_recorded(self):
+        for effort in ("low", "medium", "high", "xhigh", "default", "unrecognized", {"PRIVATE": "VALUE"}, True):
+            with self.subTest(effort=effort):
+                client = self.client(reasoning_effort=effort)
+                await client("visual", self.evidence)
+                self.assertNotIn("reasoning_effort", self.session.post.call_args.kwargs["json"])
+                self.assertNotIn("PRIVATE", json.dumps(client.diagnostics()))
+
+    async def test_schema_is_in_the_prompt_and_still_locally_enforced(self):
+        self.evidence.output_schema = {
+            "type": "object", "properties": {"activity": {"type": "string", "enum": ["conversation"]}},
+            "required": ["activity"], "additionalProperties": False,
+        }
+        self.session.post.return_value = Response(data={"choices": [{"message": {"content": '{"activity":"conversation"}'}}]})
+        client = self.client()
+        self.assertEqual({"activity": "conversation"}, await client("narrative", self.evidence))
+        payload = self.session.post.call_args.kwargs["json"]
+        prompt = payload["messages"][1]["content"][0]["text"]
+        self.assertIn("本阶段 JSON 输出契约", prompt)
+        self.assertIn(json.dumps(self.evidence.output_schema, ensure_ascii=False), prompt)
+        self.assertNotIn("response_format", payload)
         self.session.post.return_value = Response(data={"choices": [{"message": {"content": '{"activity":"unrequested detail"}'}}]})
         with self.assertRaises(ModelError) as failure:
             await client("narrative", self.evidence)
         self.assertEqual("model_schema_mismatch", failure.exception.reason)
 
-    async def test_other_models_do_not_receive_an_unverified_default_parameter(self):
-        for model in ("fixture-model", "grok-4", "grok-4.6-unverified"):
-            await CompletionClient(
-                self.session, "fixture", "https://fixture.invalid", model
-            )("prompt", self.evidence)
-            self.assertNotIn(
-                "reasoning_effort", self.session.post.call_args.kwargs["json"]
-            )
-            self.assertNotIn("response_format", self.session.post.call_args.kwargs["json"])
+    async def test_schema_is_also_explicit_for_text_only_requests(self):
+        evidence = Evidence("video", text="one retained subtitle", sources=["transcript"], output_schema={
+            "anyOf": [{"type": "object", "properties": {"ok": {"type": "boolean"}},
+                       "required": ["ok"], "additionalProperties": False}],
+        })
+        await self.client()("dialogue prompt", evidence)
+        payload = self.session.post.call_args.kwargs["json"]
+        self.assertIsInstance(payload["messages"][1]["content"], str)
+        self.assertIn(json.dumps(evidence.output_schema, ensure_ascii=False), payload["messages"][1]["content"])
+        self.assertNotIn("chat_template_kwargs", payload)
 
     async def test_schema_failure_records_rules_without_values_or_unknown_keys(self):
-        from module.resource_analysis.service import _complete_stage
         self.evidence.output_schema = {"type": "object", "properties": {
             "events": {"type": "array", "items": {"type": "object", "properties": {
                 "action": {"type": "string", "enum": ["allowed"]}},
@@ -72,80 +136,46 @@ class RequestPolicyTest(unittest.IsolatedAsyncioTestCase):
         self.session.post.return_value = Response(data={"choices": [{"message": {"content": json.dumps({
             "events": [{"action": "PRIVATE_PROSE", "PRIVATE_KEY": "PRIVATE_VALUE"}]})}}]})
         result = {"diagnostics": {"attempts": []}}
-        client = CompletionClient(self.session, "fixture", "https://fixture.invalid", "grok-4.6")
-        await _complete_stage(client, "narrative", self.evidence, "narrative", result, 5, lambda _: None)
+        await _complete_stage(self.client(), "narrative", self.evidence, "narrative", result, 5, lambda _: None)
         issues = result["diagnostics"]["attempts"][0]["schema_issues"]
         self.assertIn({"path": ["events", 0, "action"], "rule": "enum"}, issues)
         self.assertIn({"path": ["events", 0], "rule": "additionalProperties"}, issues)
         self.assertNotIn("PRIVATE", json.dumps(result))
         self.assertEqual(1, self.session.post.call_count)
 
-    async def test_explicit_effort_and_provider_default_are_preserved(self):
-        for effort in ("low", "medium", "high", "xhigh", "default"):
-            client = CompletionClient(
-                self.session,
-                "fixture",
-                "https://fixture.invalid",
-                "grok-4.6",
-                reasoning_effort=effort,
-            )
-            await client("prompt", self.evidence)
-            self.assertEqual(
-                None if effort == "default" else effort,
-                self.session.post.call_args.kwargs["json"].get("reasoning_effort"),
-            )
-
-    def test_invalid_effort_is_rejected_before_a_request(self):
-        for effort in ("unrecognized", {"private": "value"}, True):
-            with self.assertRaises(ValueError):
-                CompletionClient(
-                    self.session,
-                    "fixture",
-                    "https://fixture.invalid",
-                    "grok-4.6",
-                    reasoning_effort=effort,
-                )
-        self.session.post.assert_not_called()
-
-    async def test_public_analysis_records_the_actual_request_policy(self):
-        model = ScriptedModel("illustration", "image")
-        self.session.post.side_effect = [
-            Response(
-                data={
-                    "choices": [
-                        {
-                            "message": {
-                                "content": json.dumps(await model(stage, self.evidence))
-                            }
-                        }
-                    ]
-                }
-            )
-            for stage in ("first", "second")
-        ]
+    async def test_public_analysis_records_actual_models_options_and_numeric_usage(self):
+        scripted = ScriptedModel("illustration", "image")
+        self.session.post.side_effect = [Response(data={
+            "model": DEFAULT_MODEL,
+            "choices": [{"message": {"content": json.dumps(await scripted(stage, self.evidence)), "reasoning": "PRIVATE_REASONING"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "reasoning_tokens": 0, "total_tokens": 12,
+                      "multimodal_tokens": {"image": 5, "PRIVATE": "VALUE"}, "PRIVATE": "VALUE"},
+        }) for stage in ("first", "second")]
         transport = mock.MagicMock()
         transport.__aenter__ = mock.AsyncMock(return_value=self.session)
         transport.__aexit__ = mock.AsyncMock()
-        with mock.patch(
-            "module.resource_analysis.service.extract_evidence",
-            return_value=self.evidence,
-        ), mock.patch(
-            "module.resource_analysis.service.aiohttp.ClientSession",
-            return_value=transport,
+        with mock.patch("module.resource_analysis.service.extract_evidence", return_value=self.evidence), mock.patch(
+            "module.resource_analysis.service.aiohttp.ClientSession", return_value=transport
         ):
-            result = await analyze_resource(
-                __file__, "fixture", resource_name="fixture.jpg", model="grok-4.6"
-            )
+            result = await analyze_resource(__file__, "fixture-key", resource_name="fixture.jpg")
         self.assertEqual("complete", result["status"])
         self.assertEqual("passed", result["diagnostics"]["validation"]["status"])
-        self.assertEqual(
-            {"reasoning_effort": "low", "response_format": {"type": "json_object"}}, result["diagnostics"].get("request_options")
-        )
+        diagnostics = result["diagnostics"]
+        self.assertEqual("modelbest", diagnostics["provider"])
+        self.assertEqual({"vision": DEFAULT_MODEL, "text": DEFAULT_TEXT_MODEL}, diagnostics["models"])
+        self.assertEqual({"vision": {"chat_template_kwargs": {"enable_thinking": False}}, "text": {}}, diagnostics["request_options"])
+        self.assertEqual({"prompt_tokens": 20, "completion_tokens": 4, "reasoning_tokens": 0, "total_tokens": 24,
+                          "multimodal_tokens": {"image": 10}}, diagnostics["usage"])
+        self.assertEqual(2, len(diagnostics["model_requests"]))
+        for attempt in diagnostics["attempts"]:
+            self.assertEqual(DEFAULT_MODEL, attempt["model"])
+            self.assertEqual("vision", attempt["input_kind"])
+            self.assertEqual(12, attempt["usage"]["total_tokens"])
+            self.assertTrue(attempt["request_sent"])
+        self.assertNotIn("PRIVATE", json.dumps(diagnostics))
+        self.assertNotIn("fixture-key", json.dumps(diagnostics))
         self.assertEqual(2, self.session.post.call_count)
-
-        prompt = self.session.post.call_args_list[0].kwargs["json"]["messages"][1][
-            "content"
-        ][0]["text"]
+        prompt = self.session.post.call_args_list[0].kwargs["json"]["messages"][1]["content"][0]["text"]
         shape = json.loads(prompt.split("输出结构：\n", 1)[1].split("\n素材：", 1)[0])
         fields = list(shape)
         self.assertLess(fields.index("observations"), fields.index("category"))

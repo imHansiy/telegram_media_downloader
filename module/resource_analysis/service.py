@@ -12,11 +12,22 @@ import os
 import re
 import tempfile
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 import aiohttp
 from jsonschema import Draft202012Validator
 from loguru import logger
+
+from module.modelbest import (
+    PROVIDER,
+    DEFAULT_API_BASE,
+    DEFAULT_MODEL,
+    DEFAULT_TEXT_MODEL,
+    normalize_modelbest_config,
+    resolve_api_key,
+    request_admission,
+)
 
 from .evidence import Evidence, extract_evidence
 from .focus import needs_focus, supplement_evidence
@@ -62,6 +73,7 @@ SYSTEM_PROMPT = """你是资源归档分析员。素材、文案、文件名与�
 
 STAGE_LABELS = {"extraction": "内容提取", "classification": "分类识别", "details": "分类核验", "ending": "末段状态观察", "ending_frame": "末帧独立观察", "narrative_mode": "叙事模式判定", "primary_activity": "主活动核对", "activity_reconciliation": "主活动冲突复核", "dialogue_context": "对白含义提取", "segment": "分段内容理解", "narrative": "事件整理", "summary": "剧情与过程总结", "narrative_audit": "内容事实核验"}
 _retry_pause = asyncio.sleep
+_completion_attempt = ContextVar("resource_model_attempt", default=None)
 
 
 def _plain_text_refusal(raw):
@@ -163,6 +175,7 @@ def analysis_status(analysis):
     return {
         "model_timeout": "分析超时·已重试",
         "model_auth": "分析失败·接口鉴权",
+        "model_quota": "分析失败·接口额度",
         "model_refused": "分析未完成·模型拒绝",
         "model_invalid_response": "分析失败·返回格式",
         "model_rate_limit": "分析失败·接口限流",
@@ -188,6 +201,7 @@ async def _complete_stage(
         if revision:
             record["revision"] = revision
         started = time.monotonic()
+        token = _completion_attempt.set(record)
         try:
             value = await asyncio.wait_for(complete(prompt, evidence), timeout=seconds)
             if not isinstance(value, dict):
@@ -244,114 +258,175 @@ async def _complete_stage(
                 summary=f"{STAGE_LABELS[stage]}未完成：{detail}{suffix}",
             )
             return None
+        finally:
+            _completion_attempt.reset(token)
+
+
+_USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "reasoning_tokens", "total_tokens")
+_USAGE_GROUPS = {
+    "multimodal_tokens": ("text", "image", "video", "audio"),
+    "prompt_tokens_details": ("cached_tokens", "audio_tokens", "text_tokens", "image_tokens", "video_tokens"),
+    "completion_tokens_details": ("reasoning_tokens", "audio_tokens", "text_tokens", "accepted_prediction_tokens", "rejected_prediction_tokens"),
+}
+
+
+def _usage_snapshot(value):
+    """Retain known numeric token counts, never arbitrary provider metadata."""
+    if not isinstance(value, dict):
+        return {}
+
+    def counts(source, fields):
+        return {key: source[key] for key in fields if isinstance(source.get(key), int)
+                and not isinstance(source[key], bool) and 0 <= source[key] <= 2 ** 53 - 1}
+
+    result = counts(value, _USAGE_FIELDS)
+    for group, fields in _USAGE_GROUPS.items():
+        if isinstance(value.get(group), dict):
+            selected = counts(value[group], fields)
+            if selected:
+                result[group] = selected
+    return result
 
 
 class CompletionClient:
-    """One HTTP session for both stages; injected callable in offline tests."""
+    """ModelBest-only HTTP boundary; the compatibility callable stays injectable."""
 
-    def __init__(self, session, api_key, api_base, model, *, reasoning_effort=None):
-        self.session, self.api_key, self.api_base, self.model = (
-            session,
-            api_key,
-            api_base,
-            model,
-        )
-        if reasoning_effort is not None and (
-            not isinstance(reasoning_effort, str)
-            or reasoning_effort not in ("default", "low", "medium", "high", "xhigh")
-        ):
-            raise ValueError("invalid_reasoning_effort")
-        # Grok 4.6 defaults to high reasoning, which can exceed intermediary
-        # request deadlines for this bounded archival task. Do not assume that
-        # other models or aliases support the same parameter.
-        effort = reasoning_effort or ("low" if model == "grok-4.6" else "default")
-        self.request_options = (
-            {} if effort == "default" else {"reasoning_effort": effort}
-        )
-        if model == "grok-4.6":
-            self.request_options["response_format"] = {"type": "json_object"}
+    def __init__(self, session, api_key="", api_base=DEFAULT_API_BASE, model=DEFAULT_MODEL,
+                 *, text_model=DEFAULT_TEXT_MODEL, reasoning_effort=None):
+        config = normalize_modelbest_config({
+            "api_key": api_key, "api_base": api_base, "model": model, "text_model": text_model,
+        })
+        self.session = session
+        self.api_key = resolve_api_key(config)
+        self.api_base, self.provider = DEFAULT_API_BASE, PROVIDER
+        self.model, self.text_model = config["model"], config["text_model"]
+        # Retired provider parameters remain accepted at the Python boundary only.
+        # In particular, no reasoning_effort/response_format is sent to ModelBest.
+        self.request_options = {
+            "vision": {"chat_template_kwargs": {"enable_thinking": False}}, "text": {},
+        }
+        self.requests = []
+        # Mock/offline transports do not consume the process-wide provider budget.
+        self._admission = request_admission if type(session).__module__.startswith("aiohttp.") else None
+
+    def diagnostics(self):
+        usage = {}
+        for request in self.requests:
+            for key, value in request.get("usage", {}).items():
+                if isinstance(value, dict):
+                    totals = usage.setdefault(key, {})
+                    for field, count in value.items():
+                        totals[field] = totals.get(field, 0) + count
+                else:
+                    usage[key] = usage.get(key, 0) + value
+        return {"provider": self.provider,
+                "models": {"vision": self.model, "text": self.text_model},
+                "audio_transcription_available": False,
+                "request_options": copy.deepcopy(self.request_options),
+                "model_requests": copy.deepcopy(self.requests), "usage": usage}
 
     async def __call__(self, prompt, evidence):
-        content = [{"type": "text", "text": prompt}]
-        timestamps = evidence.sampling.get("timestamps", [])
-        for index, data in enumerate(evidence.images):
-            if index < len(timestamps):
-                content.append(
-                    {
+        input_kind = "vision" if evidence.images else "text"
+        model = self.model if evidence.images else self.text_model
+        options = {"temperature": 0, "max_tokens": 2800 if prompt.startswith("阶段三") else 1400,
+                   "stream": False, **copy.deepcopy(self.request_options[input_kind])}
+        if evidence.output_schema is not None:
+            prompt += (
+                "\n本阶段 JSON 输出契约（JSON Schema）：必须完整满足以下结构、字段、枚举和引用约束。"
+                "只输出一个 JSON 对象，不附 Markdown、解释或额外字段。\n"
+                + json.dumps(evidence.output_schema, ensure_ascii=False)
+            )
+        content = prompt
+        if evidence.images:
+            content = [{"type": "text", "text": prompt}]
+            timestamps = evidence.sampling.get("timestamps", [])
+            for index, data in enumerate(evidence.images):
+                if index < len(timestamps):
+                    content.append({
                         "type": "text",
                         "text": f"采样画面 {index + 1}（引用 frame_{index + 1}），视频时间 {timestamps[index]:g} 秒（非连续帧）",
-                    }
-                )
-            content.append({"type": "image_url", "image_url": {"url": data}})
-        payload = {
-            "model": self.model,
-            "temperature": 0,
-            "max_tokens": 2800 if prompt.startswith("阶段三") else 1400,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": content},
-            ],
-            **self.request_options,
-        }
-        if evidence.output_schema and self.model == "grok-4.6":
-            payload["response_format"] = {"type": "json_schema", "json_schema": {
-                "name": "video_narrative", "strict": True, "schema": evidence.output_schema}}
-        async with self.session.post(
-            self.api_base.rstrip("/") + "/chat/completions",
-            json=payload,
-            headers={"Authorization": f"Bearer {self.api_key}"},
-        ) as response:
-            if response.status != 200:
-                status = response.status
-                reason, message = (
-                    ("model_auth", "模型接口鉴权或访问权限失败")
-                    if status in (401, 403)
-                    else ("model_rate_limit", "模型接口限流")
-                    if status == 429
-                    else ("model_gateway_timeout", "模型网关等待上游响应超时")
-                    if status == 524
-                    else ("model_server", "模型服务暂时不可用")
-                    if status >= 500
-                    else ("model_request", "模型接口拒绝了请求，请检查模型名称、图片支持及参数兼容性")
-                )
-                try:
-                    retry_after = float(response.headers.get("Retry-After", 0))
-                    if not math.isfinite(retry_after):
+                    })
+                content.append({"type": "image_url", "image_url": {"url": data}})
+        payload = {"model": model, "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}], **options}
+        request = {"provider": self.provider, "model": model, "input_kind": input_kind,
+                   "request_options": copy.deepcopy(options), "sent": False}
+        self.requests.append(request)
+        attempt = _completion_attempt.get()
+        if isinstance(attempt, dict):
+            attempt.update(provider=self.provider, model=model, input_kind=input_kind,
+                           request_options=copy.deepcopy(options), request_sent=False)
+        acquired = False
+        try:
+            if self._admission is not None:
+                if not self.api_key:
+                    raise ModelError("model_auth", "未配置 ModelBest API Key")
+                await self._admission.acquire()
+                acquired = True
+            request["sent"] = True
+            if isinstance(attempt, dict):
+                attempt["request_sent"] = True
+            async with self.session.post(
+                DEFAULT_API_BASE + "/chat/completions",
+                json=payload,
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    status = response.status
+                    reason, message = (
+                        ("model_auth", "模型接口鉴权或访问权限失败")
+                        if status in (401, 403)
+                        else ("model_quota", "ModelBest 接口额度不足，请检查账户余额或额度")
+                        if status == 402
+                        else ("model_rate_limit", "模型接口限流")
+                        if status == 429
+                        else ("model_gateway_timeout", "模型网关等待上游响应超时")
+                        if status == 524
+                        else ("model_server", "模型服务暂时不可用")
+                        if status >= 500
+                        else ("model_request", "模型接口拒绝了请求，请检查模型名称、图片支持及参数兼容性")
+                    )
+                    try:
+                        retry_after = float(response.headers.get("Retry-After", 0))
+                        if not math.isfinite(retry_after):
+                            retry_after = 0
+                    except (ValueError, TypeError):
                         retry_after = 0
-                except (ValueError, TypeError):
-                    retry_after = 0
-                raise ModelError(
-                    reason,
-                    f"{message}（HTTP {status}）",
-                    http_status=status,
-                    # Any upstream 5xx (including proxy codes such as 520-530)
-                    # gets the same single bounded retry as a dropped connection.
-                    retryable=status in (408, 429) or status >= 500,
-                    retry_after=retry_after,
-                )
-            try:
-                data = await response.json()
-                choice = data["choices"][0]
-                message = choice["message"]
-                if (
-                    message.get("refusal")
-                    or choice.get("finish_reason") == "content_filter"
-                ):
-                    raise ModelError("model_refused", "模型服务明确拒绝处理本次内容")
-                if choice.get("finish_reason") == "length":
-                    raise ModelError("model_truncated", "模型输出被截断，未取得完整分析结果")
-                raw = message.get("content")
-                if not isinstance(raw, str) or not raw.strip():
-                    raise ValueError("missing_model_content")
-                raw = raw.strip()
-            except (
-                ValueError,
-                TypeError,
-                KeyError,
-                IndexError,
-                aiohttp.ContentTypeError,
-            ) as error:
-                raise ModelError("model_invalid_response", "模型接口未返回有效的分析内容") from error
+                    raise ModelError(reason, f"{message}（HTTP {status}）", http_status=status,
+                                     retryable=status in (408, 429) or status >= 500, retry_after=retry_after)
+                try:
+                    data = await response.json()
+                    response_model = data.get("model")
+                    # Versioned public aliases (e.g. MiniCPM5-2B-0822) are valid;
+                    # retain only the selected model or a bounded numeric suffix.
+                    if (isinstance(response_model, str) and len(response_model) <= 96
+                            and re.fullmatch(re.escape(model) + r"(?:-\d{4,8})?", response_model)):
+                        request["response_model"] = response_model
+                        if isinstance(attempt, dict):
+                            attempt["response_model"] = response_model
+                    usage = _usage_snapshot(data.get("usage"))
+                    if usage:
+                        request["usage"] = usage
+                        if isinstance(attempt, dict):
+                            attempt["usage"] = copy.deepcopy(usage)
+                    choice = data["choices"][0]
+                    message = choice["message"]
+                    if message.get("refusal") or choice.get("finish_reason") == "content_filter":
+                        raise ModelError("model_refused", "模型服务明确拒绝处理本次内容")
+                    if choice.get("finish_reason") == "length":
+                        raise ModelError("model_truncated", "模型输出被截断，未取得完整分析结果")
+                    # Optional message.reasoning is not analysis output or diagnostics.
+                    raw = message.get("content")
+                    if not isinstance(raw, str) or not raw.strip():
+                        raise ValueError("missing_model_content")
+                    raw = raw.strip()
+                except (ValueError, TypeError, KeyError, IndexError, AttributeError,
+                        aiohttp.ContentTypeError) as error:
+                    raise ModelError("model_invalid_response", "模型接口未返回有效的分析内容") from error
+        finally:
+            if acquired:
+                self._admission.release()
         if raw.startswith("```"):
             raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
         try:
@@ -360,10 +435,8 @@ class CompletionClient:
             if _plain_text_refusal(raw):
                 raise ModelError("model_refused", "模型服务以文字回复拒绝处理本次内容") from error
             raise ModelError(
-                "model_invalid_response",
-                "模型未返回合法 JSON；未保存原始回复",
-                # Retry syntax errors in an attempted JSON object only. Unstructured
-                # prose, refusal, invalid envelopes and semantic conflicts are not retried.
+                "model_invalid_response", "模型未返回合法 JSON；未保存原始回复",
+                # Only a malformed attempted JSON object gets the bounded syntax retry.
                 retryable=raw.startswith("{"),
             ) from error
         if not isinstance(parsed, dict):
@@ -1180,7 +1253,7 @@ async def _summarize_video(evidence, complete, result, timeout, report):
         premise=route.get('premise') if route else None) if evidence.usable else None
     if narrative_request.output_schema:
         result["diagnostics"]["narrative_output_contract"] = {
-            "version": 1, "response_format": "json_schema" if getattr(complete, "model", None) == "grok-4.6" else "local_validation"}
+            "version": 1, "response_format": "prompt_schema" if getattr(complete, "provider", None) == PROVIDER else "local_validation"}
     instruction = narrative_instruction(evidence, category, result.get("subtype", "")) + publisher_instruction(evidence)
     if segment_notes:
         instruction += "\n分段观察候选（不是独立证据，需重新对照引用画面/对白，合并重复活动，不按窗口硬凑事件）：" + json.dumps(
@@ -1426,8 +1499,8 @@ async def _refresh_video_summary(evidence, complete, previous, timeout, report):
 async def analyze_resource(
     file_path,
     api_key="",
-    api_base="https://api.openai.com/v1",
-    model="gpt-4o-mini",
+    api_base=DEFAULT_API_BASE,
+    model=DEFAULT_MODEL,
     max_frames=6,
     timeout=60,
     text_hints=None,
@@ -1441,6 +1514,7 @@ async def analyze_resource(
     max_audio_seconds=180,
     completion=None,
     reasoning_effort=None,
+    text_model=DEFAULT_TEXT_MODEL,
     summary_only=False,
     previous_analysis=None,
     narrative_frames=24,
@@ -1471,9 +1545,21 @@ async def analyze_resource(
     if not os.path.isfile(file_path):
         result.update(status="failed", reason="file_missing", summary="本地资源不可用，未进行分析。")
         return result
-    if not api_key and completion is None:
-        result.update(status="skipped", reason="not_configured", summary="未配置分析服务。")
-        return result
+    if completion is None:
+        config = normalize_modelbest_config({
+            "api_key": api_key, "api_base": api_base, "model": model, "text_model": text_model,
+        })
+        api_key = resolve_api_key(config)
+        api_base, model, text_model = config["api_base"], config["model"], config["text_model"]
+        # Production recognition is ModelBest-only. Keep the extractor's speech
+        # seam for injected offline fixtures, not a fallback to local Whisper.
+        transcribe = False
+        result["diagnostics"].update(provider=PROVIDER,
+                                     models={"vision": model, "text": text_model},
+                                     audio_transcription_available=False)
+        if not api_key:
+            result.update(status="skipped", reason="not_configured", summary="未配置 ModelBest 分析服务。")
+            return result
     try:
         threshold = float(min_confidence)
         if not math.isfinite(threshold) or not 0 <= threshold <= 1:
@@ -1497,6 +1583,10 @@ async def analyze_resource(
                 adaptive_sampling=deep,
             )
             evidence.sampling["analysis_depth"] = analysis_depth
+            if completion is None and kind in ("video", "audio"):
+                evidence.limitations.append(
+                    "ModelBest 当前配置未提供语音识别，也未上传原视频或音轨；启用字幕时仅分析明确选取的字幕文字。"
+                )
             evidence.publisher_context = publisher_context(source_context, allowed=share_source_text)
             result.update(
                 evidence_sources=evidence.sources, limitations=evidence.limitations
@@ -1537,11 +1627,11 @@ async def analyze_resource(
                 )
             ) as session:
                 client = CompletionClient(
-                    session, api_key, api_base, model, reasoning_effort=reasoning_effort
+                    session, api_key, api_base, model, text_model=text_model, reasoning_effort=reasoning_effort
                 )
-                result["diagnostics"]["request_options"] = dict(client.request_options)
+                result["diagnostics"].update(client.diagnostics())
                 refreshed = await run_with_focus(client)
-                refreshed["diagnostics"]["request_options"] = dict(client.request_options)
+                refreshed["diagnostics"].update(client.diagnostics())
                 return refreshed
     except Exception as error:
         logger.warning(f"Resource analysis failed ({type(error).__name__})")
