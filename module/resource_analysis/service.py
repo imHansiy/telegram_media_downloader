@@ -44,7 +44,7 @@ from .summary import (
     last_frame_visibility_prompt, last_frame_visibility_schema, parse_last_frame_visibility,
     narrative_output_schema,
     narrative_audit_schema,
-    narrative_route_prompt, narrative_route_schema, bind_story_premise,
+    narrative_route_prompt, narrative_route_schema, bind_story_premise, normalize_route,
     supported_narrative_after_audit,
     can_rewrite_unsupported_ending,
     primary_activity_indices, primary_activity_schema, primary_activity_prompt, parse_primary_activity, primary_activity_issues,
@@ -235,6 +235,29 @@ async def _complete_stage(
             )
             if failure.reason == "model_rate_limit" and attempt == 1:
                 max_attempts = 5
+            # Valid JSON that breaks the stage contract (wrong enum, missing
+            # field, too many refs) is recoverable: tell the model which rules it
+            # broke and retry once. Response values are never retained.
+            if (
+                failure.reason == "model_schema_mismatch"
+                and failure.schema_issues
+                and attempt < 2
+            ):
+                violations = [
+                    {"path": issue.get("path"), "rule": issue.get("rule")}
+                    for issue in failure.schema_issues[:8]
+                    if isinstance(issue, dict)
+                ]
+                prompt = (
+                    prompt
+                    + "\n\n上一轮输出是合法 JSON，但违反下列结构约束："
+                    + json.dumps(violations, ensure_ascii=False)
+                    + "。逐条修正：枚举只能取契约列出的值，必填字段必须给出，"
+                    "数组长度和引用数量不得超过上限。只返回修正后的 JSON 对象，"
+                    "不要解释，也不要改动已核实的内容。"
+                )
+                report(f"{STAGE_LABELS[stage]}：输出结构不合规，正在按契约修正后重试")
+                continue
             if failure.retryable and attempt < max_attempts:
                 report(
                     f"{STAGE_LABELS[stage]}：{failure}，正在重试 {attempt}/{max_attempts - 1}（最多等待 {min(300, timeout * 2):g} 秒）"
@@ -330,12 +353,19 @@ class CompletionClient:
         model = self.model if evidence.images else self.text_model
         options = {"temperature": 0, "max_tokens": 2800 if prompt.startswith("阶段三") else 1400,
                    "stream": False, **copy.deepcopy(self.request_options[input_kind])}
+        response_format = None
         if evidence.output_schema is not None:
             prompt += (
                 "\n本阶段 JSON 输出契约（JSON Schema）：必须完整满足以下结构、字段、枚举和引用约束。"
                 "只输出一个 JSON 对象，不附 Markdown、解释或额外字段。\n"
                 + json.dumps(evidence.output_schema, ensure_ascii=False)
             )
+            # The provider supports constrained decoding; sending the schema makes
+            # the structure valid by construction instead of failing afterwards.
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {"name": "stage_output", "schema": evidence.output_schema, "strict": True},
+            }
         content = prompt
         if evidence.images:
             content = [{"type": "text", "text": prompt}]
@@ -349,6 +379,8 @@ class CompletionClient:
                 content.append({"type": "image_url", "image_url": {"url": data}})
         payload = {"model": model, "messages": [
             {"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}], **options}
+        if response_format is not None:
+            payload["response_format"] = response_format
         request = {"provider": self.provider, "model": model, "input_kind": input_kind,
                    "request_options": copy.deepcopy(options), "sent": False}
         self.requests.append(request)
@@ -1156,15 +1188,26 @@ async def _summarize_video(evidence, complete, result, timeout, report):
     if category == "adult" and evidence.usable:
         report("先判断证据是否建立剧情关系")
         mode_evidence = copy.copy(evidence)
+        # The provider enforces this schema during generation; normalize_route()
+        # remains as a safety net for providers that ignore response_format.
         mode_evidence.output_schema = narrative_route_schema(evidence)
         route = await _complete_stage(complete, narrative_route_prompt(evidence) + publisher_instruction(evidence), mode_evidence,
                                       "narrative_mode", attempt, timeout, report)
         route_issues = []
         if route is None:
             route_issues.append(attempt.get("reason", "narrative_mode_missing"))
-        elif not Draft202012Validator(mode_evidence.output_schema).is_valid(route):
-            route_issues.append("narrative_route_invalid")
-        elif route["mode"] == "insufficient":
+        else:
+            # The wire contract is a strict anyOf; small models reformat it while
+            # keeping the judgement. Rebuild one valid branch from the evidence
+            # instead of failing the whole resource on a formatting slip.
+            normalized = normalize_route(route, evidence)
+            if normalized is None:
+                route_issues.append("narrative_route_invalid")
+            else:
+                if normalized != route:
+                    result["diagnostics"]["route_normalized"] = True
+                route = normalized
+        if not route_issues and route["mode"] == "insufficient":
             route_issues.append("narrative_evidence_insufficient")
         if route_issues:
             result.update(build_narrative_synopsis([], evidence, {
@@ -1249,11 +1292,15 @@ async def _summarize_video(evidence, complete, result, timeout, report):
             return
         segment_notes = [{key: note[key] for key in ("action", "evidence_refs", "start", "end", "reads")} for note in segment_notes]
     narrative_request = copy.copy(evidence)
-    narrative_request.output_schema = narrative_output_schema(evidence, category, mode=route["mode"] if route else None,
-        premise=route.get('premise') if route else None) if evidence.usable else None
+    # The ledger schema is enforced by the provider during generation, and
+    # build_narrative() re-checks grounding, timing and wording locally.
+    narrative_request.output_schema = narrative_output_schema(
+        evidence, category, mode=route["mode"] if route else None,
+        premise=route.get("premise") if route else None) if evidence.usable else None
     if narrative_request.output_schema:
         result["diagnostics"]["narrative_output_contract"] = {
-            "version": 1, "response_format": "prompt_schema" if getattr(complete, "provider", None) == PROVIDER else "local_validation"}
+            "version": 2,
+            "response_format": "json_schema" if getattr(complete, "provider", None) == PROVIDER else "local_validation"}
     instruction = narrative_instruction(evidence, category, result.get("subtype", "")) + publisher_instruction(evidence)
     if segment_notes:
         instruction += "\n分段观察候选（不是独立证据，需重新对照引用画面/对白，合并重复活动，不按窗口硬凑事件）：" + json.dumps(
@@ -1415,7 +1462,9 @@ async def _summarize_video(evidence, complete, result, timeout, report):
     revision_info = {"initial_issues": [], "status": "pending", "repairs": 0,
                      "strategy": "activity_projection" if project_activity else "model_writing"}
     result["diagnostics"]["summary_revision"] = revision_info
-    for revision in (0, 1):
+    # A single repair can still miss the first/last event. One further revision
+    # is allowed when progression is the only remaining problem.
+    for revision in (0, 1, 2):
         if project_activity:
             revised = {"summary_sentences": project_activity_synopsis(narrative, category)}
             revision_info.update(status="projected", repairs=revision)
@@ -1427,6 +1476,8 @@ async def _summarize_video(evidence, complete, result, timeout, report):
                                               evidence, narrative, category=category))
         if revised is None:
             result["summary_quality"]["issues"].append(attempt.get("reason", "summary_request_failed"))
+            return
+        if revision >= 2 and set(result["summary_quality"]["issues"]) - {"summary_drops_progression"}:
             return
         if result["summary_quality"]["status"] == "ready":
             report("核对事件、剧情类型与简介是否符合实际证据")

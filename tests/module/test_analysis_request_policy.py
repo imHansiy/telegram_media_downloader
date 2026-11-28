@@ -110,7 +110,12 @@ class RequestPolicyTest(unittest.IsolatedAsyncioTestCase):
         prompt = payload["messages"][1]["content"][0]["text"]
         self.assertIn("本阶段 JSON 输出契约", prompt)
         self.assertIn(json.dumps(self.evidence.output_schema, ensure_ascii=False), prompt)
-        self.assertNotIn("response_format", payload)
+        # The provider now constrains decoding with the same schema; the prompt
+        # still carries it and the local validator stays authoritative.
+        self.assertEqual(
+            {"type": "json_schema",
+             "json_schema": {"name": "stage_output", "schema": self.evidence.output_schema, "strict": True}},
+            payload["response_format"])
         self.session.post.return_value = Response(data={"choices": [{"message": {"content": '{"activity":"unrequested detail"}'}}]})
         with self.assertRaises(ModelError) as failure:
             await client("narrative", self.evidence)
@@ -141,7 +146,15 @@ class RequestPolicyTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn({"path": ["events", 0, "action"], "rule": "enum"}, issues)
         self.assertIn({"path": ["events", 0], "rule": "additionalProperties"}, issues)
         self.assertNotIn("PRIVATE", json.dumps(result))
-        self.assertEqual(1, self.session.post.call_count)
+        # A contract violation is retried once with the broken rules spelled out,
+        # so the fix is attempted instead of discarding the whole resource.
+        self.assertEqual(2, self.session.post.call_count)
+        content = self.session.post.call_args_list[1].kwargs["json"]["messages"][1]["content"]
+        retry_prompt = content if isinstance(content, str) else "\n".join(
+            part.get("text", "") for part in content if isinstance(part, dict))
+        self.assertIn("结构约束", retry_prompt)
+        self.assertIn("enum", retry_prompt)
+        self.assertNotIn("PRIVATE", retry_prompt)
 
     async def test_public_analysis_records_actual_models_options_and_numeric_usage(self):
         scripted = ScriptedModel("illustration", "image")
