@@ -57,7 +57,9 @@ class RequestPolicyTest(unittest.IsolatedAsyncioTestCase):
         payload = self.session.post.call_args.kwargs["json"]
         self.assertEqual(DEFAULT_TEXT_MODEL, payload["model"])
         self.assertEqual("text-only prompt", payload["messages"][1]["content"])
-        self.assertNotIn("chat_template_kwargs", payload)
+        # Thinking is disabled for the text model as well: with it on the answer
+        # arrives in reasoning_content and content is empty.
+        self.assertEqual({"enable_thinking": False}, payload["chat_template_kwargs"])
         self.assertNotIn("reasoning_effort", payload)
         self.assertNotIn("response_format", payload)
 
@@ -130,7 +132,7 @@ class RequestPolicyTest(unittest.IsolatedAsyncioTestCase):
         payload = self.session.post.call_args.kwargs["json"]
         self.assertIsInstance(payload["messages"][1]["content"], str)
         self.assertIn(json.dumps(evidence.output_schema, ensure_ascii=False), payload["messages"][1]["content"])
-        self.assertNotIn("chat_template_kwargs", payload)
+        self.assertEqual({"enable_thinking": False}, payload["chat_template_kwargs"])
 
     async def test_schema_failure_records_rules_without_values_or_unknown_keys(self):
         self.evidence.output_schema = {"type": "object", "properties": {
@@ -176,7 +178,8 @@ class RequestPolicyTest(unittest.IsolatedAsyncioTestCase):
         diagnostics = result["diagnostics"]
         self.assertEqual("modelbest", diagnostics["provider"])
         self.assertEqual({"vision": DEFAULT_MODEL, "text": DEFAULT_TEXT_MODEL}, diagnostics["models"])
-        self.assertEqual({"vision": {"chat_template_kwargs": {"enable_thinking": False}}, "text": {}}, diagnostics["request_options"])
+        self.assertEqual({"vision": {"chat_template_kwargs": {"enable_thinking": False}},
+                          "text": {"chat_template_kwargs": {"enable_thinking": False}}}, diagnostics["request_options"])
         self.assertEqual({"prompt_tokens": 20, "completion_tokens": 4, "reasoning_tokens": 0, "total_tokens": 24,
                           "multimodal_tokens": {"image": 10}}, diagnostics["usage"])
         self.assertEqual(2, len(diagnostics["model_requests"]))
