@@ -1120,12 +1120,14 @@ async def _upload_only_completed_task(runtime_app, node, message, record):
             factory,
             size,
             progress_callback=update_upload_stat,
-            progress_args=(message.id, ui_name, time.time(), node, None, True),
+            # The upload record feeds the completion row; keep the archive path
+            # so the dashboard and WebDAV preview resolve the same object.
+            progress_args=(message.id, final_name, time.time(), node, None, True),
             local_path=local,
         )
     except WebDAVUploadFailure as failure:
         mark_upload_failed(
-            node.chat_id, message.id, ui_name, size, node.task_id, node.profile_id,
+            node.chat_id, message.id, final_name, size, node.task_id, node.profile_id,
             str(failure), upload_failure=failure.as_dict(),
         )
         if failure.nonretryable:
@@ -1133,13 +1135,15 @@ async def _upload_only_completed_task(runtime_app, node, message, record):
         return DownloadStatus.FailedDownload, None
     if not success:
         mark_upload_failed(
-            node.chat_id, message.id, ui_name, size, node.task_id, node.profile_id,
+            node.chat_id, message.id, final_name, size, node.task_id, node.profile_id,
             "WebDAV upload failed; local completed file retained",
         )
         return DownloadStatus.FailedDownload, None
 
+    # Store the absolute archive path: the dashboard, preview and delete all
+    # derive the remote object from it, and a bare basename loses the folder.
     verify_and_save_download(
-        node.chat_id, message.id, ui_name, size, node.task_id, node.profile_id
+        node.chat_id, message.id, final_name, size, node.task_id, node.profile_id
     )
     clear_upload_auto_retry_count(node.chat_id, message.id, node.profile_id)
     remove_pending_download(node.chat_id, message.id, node.profile_id)

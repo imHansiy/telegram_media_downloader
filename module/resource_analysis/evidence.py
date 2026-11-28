@@ -31,6 +31,7 @@ class Evidence:
     kind: str
     text: str = ""
     images: list = field(default_factory=list)
+    videos: list = field(default_factory=list)
     sources: list = field(default_factory=list)
     limitations: list = field(default_factory=list)
     sampling: dict = field(default_factory=dict)
@@ -42,7 +43,7 @@ class Evidence:
 
     @property
     def usable(self):
-        return bool(self.text.strip() or self.images)
+        return bool(self.text.strip() or self.images or self.videos)
 
 
 _speech_lock = threading.Lock()
@@ -85,6 +86,98 @@ def _image_data(source):
     return "data:image/jpeg;base64," + base64.b64encode(buffer.getvalue()).decode(
         "ascii"
     )
+
+
+# The provider accepts a limited request body (~23 MB). Frames are the only
+# payload we send, so keep their combined base64 size well below that even for
+# long videos: downscale, then drop the least useful frames, never the source.
+MAX_IMAGE_PAYLOAD_BYTES = 20 * 1024 * 1024
+
+MAX_VIDEO_UPLOAD_BYTES = 18 * 1024 * 1024
+# Frames stay attached next to the video so the audit can check the references
+# events cite; both together must still fit one request body.
+MAX_FRAME_BYTES_WITH_VIDEO = 4 * 1024 * 1024
+# Progressively harder presets until the proxy fits; the model reads the video
+# directly, so quality is traded for a reachable payload, never for content.
+VIDEO_PROXY_PRESETS = (
+    {"scale": 640, "fps": 4, "crf": 30, "audio": "32k"},
+    {"scale": 480, "fps": 2, "crf": 34, "audio": "24k"},
+    {"scale": 360, "fps": 1, "crf": 38, "audio": None},
+)
+
+
+def video_payload(path, temp_dir, budget=MAX_VIDEO_UPLOAD_BYTES):
+    """Return (data_url, note) with a compressed copy under the request budget."""
+
+    source = Path(path)
+    if not source.is_file():
+        return None, None
+    if source.stat().st_size <= budget:
+        raw = source.read_bytes()
+        return ("data:video/mp4;base64," + base64.b64encode(raw).decode("ascii"),
+                None)
+    for index, preset in enumerate(VIDEO_PROXY_PRESETS):
+        target = Path(temp_dir) / f"proxy-{index}.mp4"
+        args = [shutil.which("ffmpeg") or "ffmpeg", "-nostdin", "-v", "error", "-y",
+                "-i", str(source), "-vf", f"scale=-2:{preset['scale']},fps={preset['fps']}",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", str(preset["crf"]),
+                "-movflags", "+faststart", "-pix_fmt", "yuv420p"]
+        if preset["audio"]:
+            args += ["-c:a", "aac", "-b:a", preset["audio"], "-ac", "1"]
+        else:
+            args += ["-an"]
+        args.append(str(target))
+        try:
+            _run(args, timeout=900)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        if target.is_file() and 0 < target.stat().st_size <= budget:
+            raw = target.read_bytes()
+            note = (f"源视频 {source.stat().st_size // 1024 // 1024}MB 已压缩为 "
+                    f"{max(1, len(raw) // 1024 // 1024)}MB 上传（{preset['scale']}p、"
+                    f"{preset['fps']}fps）供模型直接观看。")
+            return "data:video/mp4;base64," + base64.b64encode(raw).decode("ascii"), note
+    return None, None
+
+
+
+
+
+def limit_image_payload(images, budget=MAX_IMAGE_PAYLOAD_BYTES):
+    """Fit sampled frames into one request budget; returns (images, note)."""
+
+    items = list(images or [])
+    total = sum(len(item) for item in items)
+    if total <= budget:
+        return items, None
+    resized = []
+    for item in items:
+        header, _, payload = item.partition(",")
+        try:
+            raw = base64.b64decode(payload)
+            with Image.open(io.BytesIO(raw)) as image:
+                image = image.convert("RGB")
+                image.thumbnail((768, 768))
+                buffer = io.BytesIO()
+                image.save(buffer, format="JPEG", quality=70)
+            resized.append(header + "," + base64.b64encode(buffer.getvalue()).decode("ascii"))
+        except Exception:  # noqa: BLE001
+            resized.append(item)
+    total = sum(len(item) for item in resized)
+    if total <= budget:
+        return resized, "为控制请求体积，采样画面已降采样后发送。"
+    # Still too large: keep an even spread of frames so the whole timeline is covered.
+    budget_total, kept, count = 0, [], len(resized)
+    for index in range(count):
+        remaining = count - index
+        share = max(1, (budget - budget_total) // max(1, remaining))
+        item = resized[index]
+        if len(item) <= share or not kept:
+            kept.append(item)
+            budget_total += len(item)
+    if len(kept) == count:
+        kept = kept[:max(1, count // 2)]
+    return kept, f"为控制请求体积，仅发送{len(kept)}帧采样画面。"
 
 
 def _frame_features(path):
@@ -609,6 +702,13 @@ def extract_evidence(
     evidence = Evidence(kind)
     try:
         if kind == "video":
+            payload, note = video_payload(path, temp_dir)
+            if payload:
+                evidence.videos = [payload]
+                evidence.sources.append("video_upload")
+                evidence.limitations.append(
+                    note or "视频已完整上传供模型直接观看。"
+                )
             if timeline:
                 options = {"adaptive": True} if adaptive_sampling else {}
                 _frames(path, max_frames, temp_dir, evidence, timeline=True, audio_seconds=max(10, min(600, max_audio_seconds)), **options)

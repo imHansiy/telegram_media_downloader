@@ -824,9 +824,25 @@ class DownloadBot:
             key in message
             for key in ("photo", "video", "document", "audio", "voice", "video_note")
         ):
+            # A media message reaches this fallback without its Pyrogram payload.
+            # Fetch the real message with the bot client and queue the same
+            # download path the Pyrogram handler uses, instead of dropping it.
+            try:
+                # Download over Bot API HTTP on a worker thread: the shared event
+                # loop can be busy with downloads for minutes, and blocking the
+                # polling thread on it dropped the message.
+                queued = self.queue_bot_api_media(message, chat_id, message_id)
+            except Exception as error:  # noqa: BLE001
+                logger.warning(
+                    "Bot API media handling failed: {}", type(error).__name__
+                )
+                queued = False
+
             self.send_message_sync(
                 chat_id,
-                "已收到媒体消息。当前线上兜底通道先支持 Telegram 消息链接下载，请发送对应消息链接。",
+                "已收到媒体消息，正在加入下载任务。"
+                if queued
+                else "收到媒体消息，但暂时无法读取该消息，请稍后重发或改发消息链接。",
                 reply_to_message_id=message_id,
             )
             return
@@ -836,6 +852,144 @@ class DownloadBot:
             "请发送 Telegram 消息链接，或直接发送/转发包含媒体的消息。",
             reply_to_message_id=message_id,
         )
+
+    def queue_bot_api_media(self, message, chat_id, message_id) -> bool:
+        """Start a worker that downloads the media over Bot API and queues it."""
+
+        if not getattr(self.app, "bot_token", None):
+            return False
+        threading.Thread(
+            target=self._bot_api_media_worker,
+            args=(message, chat_id, message_id),
+            name="bot-api-media",
+            daemon=True,
+        ).start()
+        return True
+
+    @staticmethod
+    def _bot_api_file_ref(message):
+        """Pick the file that the message carries, largest photo last."""
+
+        for key in ("video", "document", "audio", "voice", "video_note"):
+            payload = message.get(key)
+            if isinstance(payload, dict) and payload.get("file_id"):
+                return payload, key
+        photos = message.get("photo")
+        if isinstance(photos, list) and photos:
+            return photos[-1], "photo"
+        return None, None
+
+    def _bot_api_media_worker(self, message, chat_id, message_id):
+        ref, kind = self._bot_api_file_ref(message)
+        if not ref:
+            logger.info("Bot API media without a downloadable file: id={}", message_id)
+            return
+        token = self.app.bot_token
+        base = "https://api.telegram.org/bot" + token
+        try:
+            info = requests.get(
+                base + "/getFile", params={"file_id": ref["file_id"]}, timeout=30
+            ).json()
+            remote_path = (info.get("result") or {}).get("file_path")
+            if not info.get("ok") or not remote_path:
+                logger.warning("Bot API getFile failed for id={}", message_id)
+                return
+            name = ref.get("file_name") or os.path.basename(remote_path)
+            safe_name = "".join(ch for ch in name if ch not in '\\/:*?"<>|').strip() or f"media-{message_id}"
+            target_dir = os.path.join(self.app.temp_save_path, str(chat_id))
+            os.makedirs(target_dir, exist_ok=True)
+            target = os.path.join(target_dir, safe_name)
+            with requests.get(base.replace("/bot", "/file/bot") + "/" + remote_path,
+                              stream=True, timeout=300) as response:
+                response.raise_for_status()
+                with open(target, "wb") as handle:
+                    for chunk in response.iter_content(1024 * 1024):
+                        handle.write(chunk)
+            size = os.path.getsize(target)
+            logger.info(
+                "Bot API media downloaded: id={} bytes={} kind={}",
+                message_id, size, kind,
+            )
+            asyncio.run(self._process_bot_api_media(chat_id, message_id, target, safe_name, size))
+        except Exception as error:  # noqa: BLE001
+            logger.warning("Bot API media download failed: {}", type(error).__name__)
+
+    async def _process_bot_api_media(self, chat_id, message_id, local_path, name, size):
+        """Upload and register a file that arrived through the Bot API."""
+
+        from media_downloader import _upload_only_completed_task
+
+        final = os.path.join(self.app.save_path, str(chat_id), name)
+        os.makedirs(os.path.dirname(final), exist_ok=True)
+        runtime = self.app
+        node = TaskNode(chat_id=chat_id, profile_id=None)
+        stub = SimpleNamespace(id=message_id, chat_id=chat_id)
+        record = {"file_name": final, "total_size": size}
+        status, _ = await _upload_only_completed_task(runtime, node, stub, record)
+        logger.info(
+            "Bot API media processed: id={} status={}", message_id, status
+        )
+        if str(status).endswith("SuccessDownload"):
+            self._submit_bot_api_analysis(chat_id, message_id, final)
+
+    def _submit_bot_api_analysis(self, chat_id, message_id, path):
+        """Queue the same analysis the downloader would have run."""
+
+        try:
+            from module.cloud_drive import CloudDrive
+            from module.resource_analysis.jobs import analysis_jobs
+            from module.resource_analysis.library import catalog_store, history_entries
+
+            config = getattr(self.app, "video_classifier_config", {}) or {}
+            drive = getattr(self.app, "cloud_drive_config", None)
+            if drive is None or not config.get("enable"):
+                return
+            store = catalog_store(drive)
+            entries = history_entries(
+                {chat_id: {message_id: {"file_name": path, "state": "completed",
+                                        "total_size": os.path.getsize(path)}}},
+                self.app.save_path, CloudDrive.get_relative_upload_path,
+            )
+            if not entries:
+                return
+            relative, entry = next(iter(entries.items()))
+            store.put(entry)
+            analysis_jobs.submit(
+                (str(store.path), relative), entry, None, None, config, store
+            )
+            logger.info("Bot API media analysis queued: id={}", message_id)
+        except Exception as error:  # noqa: BLE001
+            logger.warning(
+                "Bot API media analysis queue failed: {}", type(error).__name__
+            )
+
+    async def download_bot_api_media(self, chat_id, message_id) -> bool:
+        """Queue a media message that arrived through the Bot API fallback."""
+
+        client = getattr(self, "client", None)
+        if client is None:
+            return False
+        try:
+            # Never let a slow client call block the polling thread indefinitely.
+            message = await asyncio.wait_for(
+                client.get_messages(chat_id, message_id), timeout=20
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Bot API media fetch timed out: chat={} id={}", chat_id, message_id)
+            return False
+        if message is None or getattr(message, "empty", False):
+            logger.info("Bot API media message unavailable: chat={} id={}", chat_id, message_id)
+            return False
+        has_media = bool(getattr(message, "media", None)) and bool(
+            getattr(message, getattr(message, "media").value, None)
+        ) if getattr(message, "media", None) else False
+        if not has_media:
+            return False
+        await direct_download(self, chat_id, message, message, client)
+        logger.info(
+            "Bot API media queued: chat={} message_id={}", chat_id, message_id
+        )
+        return True
 
     @staticmethod
     def bot_api_webhook_send_payload(chat_id, text: str, reply_to_message_id=None):
