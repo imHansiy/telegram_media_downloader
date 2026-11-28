@@ -325,8 +325,12 @@ class CompletionClient:
         self.model, self.text_model = config["model"], config["text_model"]
         # Retired provider parameters remain accepted at the Python boundary only.
         # In particular, no reasoning_effort/response_format is sent to ModelBest.
+        # Thinking stays off for both modalities: with it on, MiniCPM returns an
+        # empty content field and puts the answer in reasoning_content, which is
+        # not the analysis output and made stages fail with model_invalid_response.
         self.request_options = {
-            "vision": {"chat_template_kwargs": {"enable_thinking": False}}, "text": {},
+            "vision": {"chat_template_kwargs": {"enable_thinking": False}},
+            "text": {"chat_template_kwargs": {"enable_thinking": False}},
         }
         self.requests = []
         # Mock/offline transports do not consume the process-wide provider budget.

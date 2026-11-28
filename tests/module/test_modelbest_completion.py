@@ -176,7 +176,9 @@ class CompletionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("chat_template_kwargs", attempts["classification"]["request_options"])
         self.assertEqual(DEFAULT_TEXT_MODEL, attempts["dialogue_context"]["model"])
         self.assertEqual(3, attempts["dialogue_context"]["usage"]["total_tokens"])
-        self.assertNotIn("chat_template_kwargs", attempts["dialogue_context"]["request_options"])
+        # Thinking is disabled for text stages too: otherwise the answer arrives
+        # in reasoning_content and content stays empty.
+        self.assertIn("chat_template_kwargs", attempts["dialogue_context"]["request_options"])
         self.assertEqual(23, client.diagnostics()["usage"]["total_tokens"])
 
     async def test_mock_transport_does_not_consume_request_admission(self):
