@@ -1401,6 +1401,11 @@ class ProfileRuntime:
     started_at: float = field(default_factory=time.time)
 
 
+# Live account runtimes, keyed by profile id. Module level so the bot can reach
+# the default session when downloading a message it received.
+runtimes: dict[str, "ProfileRuntime"] = {}
+
+
 def _clean_telegram_api_value(value) -> str:
     if value is None:
         return ""
@@ -1462,7 +1467,6 @@ def _create_client_for_runtime(profile: dict, runtime_app: Application):
 
 def main():
     """Main function of the downloader."""
-    runtimes: dict[str, ProfileRuntime] = {}
     bot_owner_profile_id = None
     retrying_uploads: set[tuple[str, int, int]] = set()
     scheduled_auto_retries: set[tuple[str, int, int]] = set()
