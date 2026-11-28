@@ -373,6 +373,43 @@ def narrative_route_prompt(evidence):
     )
 
 
+def normalize_route(raw, evidence):
+    """Coerce a routing answer onto one valid branch instead of discarding it.
+
+    The wire contract is a strict anyOf, and small models routinely add
+    ``premise`` to an activity answer or keep references on an insufficient one.
+    Those are formatting slips, not wrong judgements, so the branch is chosen
+    from ``mode`` and every field is rebuilt from the evidence catalogue. A mode
+    that cannot be understood still fails closed.
+    """
+    if not isinstance(raw, dict):
+        return None
+    refs = {row["id"] for row in evidence_catalog(evidence)}
+    mode = raw.get("mode")
+    if mode not in ("story", "activity", "insufficient"):
+        return None
+    kept = [ref for ref in (raw.get("evidence_refs") or []) if isinstance(ref, str) and ref in refs]
+    kept = list(dict.fromkeys(kept))[:12]
+    if mode == "insufficient":
+        return {"mode": "insufficient", "basis": "unreadable", "evidence_refs": []}
+    if mode == "story":
+        premise = raw.get("premise") if isinstance(raw.get("premise"), dict) else {}
+        action = premise.get("action") if isinstance(premise.get("action"), str) else ""
+        action = " ".join(action.split())
+        premise_refs = [ref for ref in (premise.get("evidence_refs") or [])
+                        if isinstance(ref, str) and ref in refs]
+        premise_refs = list(dict.fromkeys(premise_refs))[:12]
+        if len(kept) >= 2 and 4 <= len(action) <= 160 and premise_refs:
+            return {"mode": "story", "basis": "goal_or_problem", "evidence_refs": kept,
+                    "premise": {"action": action, "evidence_refs": premise_refs}}
+        # A story without a usable premise is an activity answer, not a story.
+        if not kept:
+            return None
+    if not kept:
+        return None
+    return {"mode": "activity", "basis": "activity_only", "evidence_refs": kept}
+
+
 def bind_story_premise(narrative, route, *, raw=None):
     """Keep the route's concrete premise traceable without inventing ledger events.
 
@@ -834,6 +871,7 @@ def build_narrative(raw, evidence, *, category=""):
     mode = raw.get("mode")
     catalog = {item["id"]: item for item in evidence_catalog(evidence)}
     issues, events, omitted_context, omitted_detail = [], [], 0, 0
+    omitted_audio = 0
     if raw.get("version") != 2:
         issues.append("narrative_schema_version")
     if mode not in ("story", "activity", "insufficient"):
@@ -884,9 +922,16 @@ def build_narrative(raw, evidence, *, category=""):
         if category == "adult" and _AGE_CODED_PERSON.search(action):
             issues.append("unsupported_person_reference")
         if _AUDIO.search(action) and not any(catalog[ref]["kind"] in ("transcript", "speech_presence") for ref in refs):
-            issues.append("unsupported_audio")
+            # A sound or speech claim without audio evidence is not grounded. Drop
+            # this event instead of discarding every grounded visual event, which
+            # made whole resources resolve to "insufficient".
+            omitted_audio += 1
+            continue
         if importance == "context" and (mode != "activity" or category != "adult" or any(catalog[ref]["kind"] != "transcript" for ref in refs)):
-            issues.append("unsupported_dialogue_context")
+            # Same for dialogue context: with no transcript the claim cannot
+            # stand, but the remaining ledger still can.
+            omitted_audio += 1
+            continue
         if _NON_SPEECH_AUDIO.search(action) or _GLOBAL_SEQUENCE.search(action):
             issues.append("unsupported_event_claim")
         phase = item.get("phase")
