@@ -23,8 +23,8 @@ jobs:
 
       - name: Sync and deploy to ModelScope Studio
         env:
-          # ModelScope Studio 的 master 是受保护分支，禁止 force push。
-          # 必须先合并 Studio 侧历史，再普通推送，然后调用部署接口。
+          # ModelScope Studio keeps master protected: force push is rejected.
+          # Fetch and merge Studio history first, then push normally, then deploy.
           MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_API_TOKEN }}
           STUDIO_REPO: u09f26e1c/telegram-media-downloader
         run: |
@@ -42,7 +42,7 @@ jobs:
           sed -i "s/Deploy cache bust:.*/Deploy cache bust: ${TIMESTAMP}/" Dockerfile || true
           git commit -am "chore(deploy): bust modelscope build cache [skip ci]" || true
 
-          # 令牌只放进 remote，避免出现在命令行输出里。
+          # Keep the token inside the remote configuration, never in argv.
           git remote remove modelscope 2>/dev/null || true
           git remote add modelscope "https://oauth2:${MODELSCOPE_TOKEN}@www.modelscope.ai/studios/${STUDIO_REPO}.git"
 
@@ -59,25 +59,24 @@ jobs:
             git commit -m "chore(deploy): keep GitHub source when syncing to ModelScope" || true
           fi
 
-          echo "Pushing to ModelScope Studio master (fast-forward, no force)..."
+          echo "Pushing to ModelScope Studio master (no force)..."
           git push modelscope HEAD:master
 
           echo "Triggering ModelScope deploy API..."
-          curl -sS -X POST \
+          STATUS=$(curl -sS -X POST \
             -H "Authorization: Bearer ${MODELSCOPE_TOKEN}" \
             -H "Accept: application/json" \
             "https://www.modelscope.ai/openapi/v1/studios/${STUDIO_REPO}/deploy" \
-            -o /tmp/deploy.json -w '%{http_code}\n'
+            -o /tmp/deploy.json -w '%{http_code}')
+          echo "deploy API HTTP ${STATUS}"
           head -c 400 /tmp/deploy.json || true
           echo
-          python3 - <<'PY'
-import json, sys
-try:
-    data = json.load(open('/tmp/deploy.json'))
-except Exception:
-    sys.exit(0)
-if data.get('success') is False:
-    print('::error::ModelScope deploy API rejected the request')
-    sys.exit(1)
-PY
+          case "${STATUS}" in
+            2*) ;;
+            *) echo "::error::ModelScope deploy API returned HTTP ${STATUS}"; exit 1 ;;
+          esac
+          if grep -q '"success":[[:space:]]*false' /tmp/deploy.json; then
+            echo "::error::ModelScope deploy API rejected the request"
+            exit 1
+          fi
           echo "ModelScope Studio deployment triggered."
