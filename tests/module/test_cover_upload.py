@@ -182,7 +182,7 @@ class DownloadCoverIntegrationTest(unittest.IsolatedAsyncioTestCase):
             hide_file_name=False,
             generate_video_covers=True,
             video_classifier_config={"enable": False},
-            cloud_drive_config=CloudDriveConfig(upload_adapter="webdav"),
+            cloud_drive_config=CloudDriveConfig(enable_upload_file=True, upload_adapter="webdav"),
         )
         self.patches = {}
         for name in (
