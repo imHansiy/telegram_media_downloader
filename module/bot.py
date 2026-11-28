@@ -831,7 +831,9 @@ class DownloadBot:
                 # Download over Bot API HTTP on a worker thread: the shared event
                 # loop can be busy with downloads for minutes, and blocking the
                 # polling thread on it dropped the message.
-                queued = self.queue_bot_api_media(message, chat_id, message_id)
+                queued = self.queue_bot_api_media(
+                    message, chat_id, message_id, (message.get("from") or {}).get("id")
+                )
             except Exception as error:  # noqa: BLE001
                 logger.warning(
                     "Bot API media handling failed: {}", type(error).__name__
@@ -853,18 +855,108 @@ class DownloadBot:
             reply_to_message_id=message_id,
         )
 
-    def queue_bot_api_media(self, message, chat_id, message_id) -> bool:
+    def queue_bot_api_media(self, message, chat_id, message_id, user_id=None) -> bool:
         """Start a worker that downloads the media over Bot API and queues it."""
 
         if not getattr(self.app, "bot_token", None):
             return False
         threading.Thread(
             target=self._bot_api_media_worker,
-            args=(message, chat_id, message_id),
+            args=(message, chat_id, message_id, user_id),
             name="bot-api-media",
             daemon=True,
         ).start()
         return True
+
+    async def download_session_media(self, message, client) -> bool:
+        """Download a received media message over MTProto and process it."""
+
+        try:
+            media = getattr(message, message.media.value, None) if message.media else None
+            name = getattr(media, "file_name", None) or f"media-{message.id}"
+            safe_name = "".join(
+                ch for ch in str(name) if ch not in '\\/:*?"<>|'
+            ).strip() or f"media-{message.id}"
+            target_dir = os.path.join(self.app.temp_save_path, str(message.chat.id))
+            os.makedirs(target_dir, exist_ok=True)
+            target = os.path.join(target_dir, safe_name)
+            path = await client.download_media(message, file_name=target)
+            if not path or not os.path.exists(path):
+                logger.info("Session media download returned no file: id={}", message.id)
+                return False
+            size = os.path.getsize(path)
+            logger.info(
+                "Session media downloaded: id={} bytes={} kind={}",
+                message.id, size, message.media.value if message.media else "?",
+            )
+            await self._process_bot_api_media(
+                message.chat.id, message.id, path, safe_name, size
+            )
+            self.send_message_sync(
+                message.chat.id,
+                f"已下载并归档：{safe_name}（{max(1, size // 1024)} KB）",
+                reply_to_message_id=message.id,
+            )
+            return True
+        except Exception as error:  # noqa: BLE001
+            import traceback
+            logger.warning("Session media failed: {}", type(error).__name__)
+            logger.debug(traceback.format_exc())
+            return False
+
+    def _session_media_worker(self, chat_id, message_id, user_id=None) -> bool:
+        """Download the message with the default account session (MTProto)."""
+
+        try:
+            resolver = getattr(self, "download_runtime_resolver", None)
+            runtime = resolver(str(user_id or "")) if callable(resolver) else None
+            client = (runtime or {}).get("client")
+            profile_id = (runtime or {}).get("profile_id")
+            if client is None:
+                logger.info(
+                    "Session media unavailable, falling back to Bot API: id={}", message_id
+                )
+                return False
+
+            # From the account's side this chat is identified by the bot's own
+            # id, not by the human's user id that the Bot API reports.
+            session_chat = getattr(getattr(self.client, "me", None), "id", None) or chat_id
+
+            async def run():
+                message = await asyncio.wait_for(
+                    client.get_messages(session_chat, message_id), timeout=60
+                )
+                if message is None or getattr(message, "empty", False):
+                    return False
+                if not (message.media and getattr(message, message.media.value, None)):
+                    logger.info("Session media message has no media: id={}", message_id)
+                    return False
+                await direct_download(
+                    self, message.chat.id, message, message, client, profile_id=profile_id
+                )
+                return True
+
+            # The account client lives on the application loop; a fresh loop in
+            # this thread cannot drive it. Hand the coroutine to that loop.
+            loop = getattr(client, "loop", None) or getattr(self.app, "loop", None)
+            if loop is None:
+                return False
+            queued = asyncio.run_coroutine_threadsafe(run(), loop).result(timeout=180)
+            if queued:
+                logger.info(
+                    "Session media queued: chat={} message_id={}", chat_id, message_id
+                )
+                self.send_message_sync(
+                    chat_id,
+                    "已收到媒体消息，正在加入下载任务。",
+                    reply_to_message_id=message_id,
+                )
+            return queued
+        except Exception as error:  # noqa: BLE001
+            import traceback
+            logger.warning("Session media download failed: {}", type(error).__name__)
+            logger.debug(traceback.format_exc())
+            return False
 
     @staticmethod
     def _bot_api_file_ref(message):
@@ -879,7 +971,12 @@ class DownloadBot:
             return photos[-1], "photo"
         return None, None
 
-    def _bot_api_media_worker(self, message, chat_id, message_id):
+    def _bot_api_media_worker(self, message, chat_id, message_id, user_id=None):
+        # The account session can read this chat and has no Bot API file cap, so
+        # it downloads the media first. Bot API HTTP stays as a fallback for
+        # deployments without a usable session.
+        if self._session_media_worker(chat_id, message_id, user_id):
+            return
         ref, kind = self._bot_api_file_ref(message)
         if not ref:
             logger.info("Bot API media without a downloadable file: id={}", message_id)
@@ -911,8 +1008,21 @@ class DownloadBot:
                 message_id, size, kind,
             )
             asyncio.run(self._process_bot_api_media(chat_id, message_id, target, safe_name, size))
+            self.send_message_sync(
+                chat_id,
+                f"已下载并归档：{safe_name}（{max(1, size // 1024)} KB）",
+                reply_to_message_id=message_id,
+            )
         except Exception as error:  # noqa: BLE001
             logger.warning("Bot API media download failed: {}", type(error).__name__)
+            try:
+                self.send_message_sync(
+                    chat_id,
+                    f"下载失败（{type(error).__name__}）。超过 20 MB 的文件无法通过 Bot API 下载，请改用消息链接。",
+                    reply_to_message_id=message_id,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     async def _process_bot_api_media(self, chat_id, message_id, local_path, name, size):
         """Upload and register a file that arrived through the Bot API."""
@@ -2234,10 +2344,15 @@ async def download_forward_media(
         None
     """
 
-    # Private-chat media is handled by the Bot API path: it receives the file ids
-    # and downloads over HTTP. Claiming the message here marked it processed and
-    # then the downloader re-fetched a shell without media, dropping the file.
-    return
+    # Media is downloaded from this very message over MTProto: the bot client has
+    # the media object here, needs no chat/message id mapping, and MTProto has no
+    # Bot API 20 MB download cap. Messages without media stay unclaimed so the Bot
+    # API path can still handle them.
+    if not (message.media and getattr(message, message.media.value, None)):
+        return
+    if not _bot.mark_private_message_processed(message.chat.id, message.id):
+        return
+    await _bot.download_session_media(message, client)
 
     await client.send_message(
         message.from_user.id,

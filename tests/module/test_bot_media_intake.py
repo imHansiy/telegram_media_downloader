@@ -41,3 +41,43 @@ class MediaIntakeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionMediaDownloadTest(unittest.IsolatedAsyncioTestCase):
+    async def test_downloads_the_received_message_and_processes_it(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            media = SimpleNamespace(file_name="clip.mp4", file_size=30_000_000)
+            message = SimpleNamespace(id=428, chat=SimpleNamespace(id=8906676091),
+                                      media=SimpleNamespace(value="video"), video=media)
+
+            async def fake_download(_message, file_name=None):
+                os.makedirs(os.path.dirname(file_name), exist_ok=True)
+                Path(file_name).write_bytes(b"x" * 1024)
+                return file_name
+
+            bot = SimpleNamespace(app=SimpleNamespace(temp_save_path=temp_dir),
+                                  _process_bot_api_media=mock.AsyncMock(),
+                                  send_message_sync=mock.Mock())
+            client = SimpleNamespace(download_media=fake_download)
+            ok = await bot_module.DownloadBot.download_session_media(bot, message, client)
+            self.assertTrue(ok)
+            bot._process_bot_api_media.assert_awaited_once()
+            args = bot._process_bot_api_media.await_args.args
+            self.assertEqual(428, args[1])
+            self.assertEqual(1024, args[4])
+
+    async def test_message_without_media_is_not_downloaded(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        message = SimpleNamespace(id=1, chat=SimpleNamespace(id=2), media=None)
+        bot = SimpleNamespace(app=SimpleNamespace(temp_save_path="/tmp"),
+                              _process_bot_api_media=mock.AsyncMock(),
+                              send_message_sync=mock.Mock())
+        ok = await bot_module.DownloadBot.download_session_media(bot, message, SimpleNamespace())
+        self.assertFalse(ok)
+        bot._process_bot_api_media.assert_not_awaited()
