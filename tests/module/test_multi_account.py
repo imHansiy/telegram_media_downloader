@@ -180,7 +180,7 @@ class AccountStatusTestCase(unittest.TestCase):
         try:
             with mock.patch.object(web.db, "conn", object()), mock.patch.object(
                 web,
-                "_load_current_config",
+                "_raw_current_config",
                 return_value={"media_types": ["photo"]},
             ), mock.patch.object(
                 web, "_save_current_config", save_config

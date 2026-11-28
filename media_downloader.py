@@ -23,6 +23,7 @@ from module.bot import register_admin_user_id, start_download_bot, stop_download
 from module.cloud_drive import CloudDrive
 from module.webdav_errors import WebDAVUploadFailure
 from module.db import db
+from module.modelbest import normalize_modelbest_config, resolve_api_key
 from module.resource_analysis import analyze_resource, detect_resource_kind
 from module.resource_analysis.service import analysis_status
 from module.resource_analysis.source import capture_source, source_digest, file_digest
@@ -433,7 +434,9 @@ async def _apply_resource_category_path(
             and previous_source.get("association") == "media_group" and previous_source.get("caption")):
         source = previous_source
     record["source_context"] = source
-    config = getattr(runtime_app, "video_classifier_config", None) or {}
+    config = normalize_modelbest_config(
+        getattr(runtime_app, "video_classifier_config", None) or {}
+    )
     if not config.get("enable"):
         return None
     kind = detect_resource_kind(
@@ -453,21 +456,22 @@ async def _apply_resource_category_path(
             return None
         # Upload retries reuse the result from this completed local resource.
         fingerprint = hashlib.sha256(json.dumps({
-            "analysis_pipeline": 37,
+            "analysis_pipeline": 38,
+            "request_contract": "modelbest-prompt-schema-v1",
             "content_sha256": await asyncio.to_thread(file_digest, temp_download_path),
             "source_sha256": source_digest(source),
             "name": os.path.basename(file_name), "kind": kind, "size": os.path.getsize(temp_download_path),
             "options": {key: config.get(key) for key in (
-                "api_base", "model", "max_frames", "narrative_frames", "min_confidence", "transcribe", "max_audio_seconds", "reasoning_effort", "share_source_text", "use_subtitles")},
+                "provider", "api_base", "model", "text_model", "max_frames", "narrative_frames", "min_confidence", "transcribe", "max_audio_seconds", "share_source_text", "use_subtitles")},
         }, sort_keys=True).encode()).hexdigest()
         result = record.get("resource_analysis") if record.get("analysis_fingerprint") == fingerprint else None
         if not result or result.get("status") not in ("complete", "needs_review"):
             result = await analyze_resource(
                 temp_download_path,
-                config.get("api_key") or os.getenv("OPENAI_API_KEY") or "",
-                api_base=config.get("api_base", "https://api.openai.com/v1"),
-                model=config.get("model", "gpt-4o-mini"),
-                reasoning_effort=config.get("reasoning_effort"),
+                resolve_api_key(config),
+                api_base=config["api_base"],
+                model=config["model"],
+                text_model=config["text_model"],
                 max_frames=int(config.get("max_frames", 6)), timeout=int(config.get("timeout", 60)),
                 narrative_frames=int(config.get("narrative_frames", 24)),
                 text_hints={"file_name": os.path.basename(file_name)},
@@ -605,6 +609,7 @@ async def download_task(
     # Skip file size check for WebDAV streaming (file doesn't exist locally)
     if (
         runtime_app.cloud_drive_config.upload_adapter == "webdav"
+        and runtime_app.cloud_drive_config.enable_upload_file
         and download_status == DownloadStatus.SuccessDownload
     ):
         file_size = 0  # File was streamed directly, not saved locally

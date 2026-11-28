@@ -5,6 +5,13 @@
 
 import React, { useEffect, useState } from "react";
 import { kindLabels, ResourceKind } from "../library/model";
+import { modelBestTextModel, modelBestVisionModel } from "../modelbest";
+import { AdditionalSettings, PathTokensInput } from "./AdditionalSettings";
+import {
+  SETTINGS_SECTIONS, SUPPORTED_MEDIA_TYPES, FILE_PATH_TOKENS,
+  applyUiSettings, clearSettingSecret, isSecretSetting, isSettingLocked,
+  publicSettingsConfig, settingOverride, settingsSectionForPath, validateSettings,
+} from "../settings";
 import {
   BotStatusConfig,
   BotStartupNotificationMode,
@@ -12,7 +19,15 @@ import {
   SyncRule,
   MediaType,
   VideoClassifierConfig,
+  MODELBEST_API_BASE,
+  MODELBEST_DOCS_URL,
+  MODELBEST_PROVIDER,
+  MODELBEST_TEXT_MODELS,
+  MODELBEST_VISION_MODELS,
   defaultVideoClassifier,
+  RawSettingsConfig,
+  SettingsSaveResult,
+  FilePathToken,
 } from "../types";
 import {
   Bell,
@@ -26,37 +41,46 @@ import {
 
 interface ConfigPanelProps {
   config: CloudStorageConfig;
+  rawConfig: RawSettingsConfig;
   rule: SyncRule;
   statusConfig: BotStatusConfig;
   vcConfig: VideoClassifierConfig;
-  onSaveConfig: (config: CloudStorageConfig) => void;
-  onSaveRule: (rule: SyncRule) => void;
-  onSaveAll?: (
+  readOnly?: boolean;
+  onSaveConfig?: (config: CloudStorageConfig) => void;
+  onSaveRule?: (rule: SyncRule) => void;
+  onOpenAccounts?: () => void;
+  onSaveAll: (
     config: CloudStorageConfig,
     rule: SyncRule,
     statusConfig: BotStatusConfig,
     vcConfig?: VideoClassifierConfig,
-  ) => Promise<void> | void;
+    settingsDraft?: RawSettingsConfig,
+  ) => Promise<SettingsSaveResult>;
 }
 
 export function ConfigPanel({
   config,
+  rawConfig,
   rule,
   statusConfig,
   vcConfig,
-  onSaveConfig,
-  onSaveRule,
+  readOnly = false,
+  onOpenAccounts,
   onSaveAll,
 }: ConfigPanelProps) {
   // Local states for cloud storage config
   const [davUrl, setDavUrl] = useState(config.url);
   const [davUser, setDavUser] = useState(config.username);
-  const [davPass, setDavPass] = useState(config.password || "");
+  const [davPass, setDavPass] = useState("");
+  const [settingsDraft, setSettingsDraft] = useState(() => publicSettingsConfig(rawConfig));
+  const [draftErrors, setDraftErrors] = useState<Record<string, string>>({});
+  const [saveDetails, setSaveDetails] = useState("");
   const [davDir, setDavDir] = useState(config.remoteDir);
 
   // Local states for Sync rules
   const [mediaTypes, setMediaTypes] = useState<MediaType[]>(rule.mediaTypes);
   const [savePathPattern, setSavePathPattern] = useState(rule.savePathPattern);
+  const [filePathPrefix, setFilePathPrefix] = useState<FilePathToken[]>(rule.filePathPrefix);
   const [generateVideoCovers, setGenerateVideoCovers] = useState(
     rule.generateVideoCovers,
   );
@@ -64,11 +88,13 @@ export function ConfigPanel({
     useState<BotStartupNotificationMode>(statusConfig.startupNotificationMode);
   const [statusChatId, setStatusChatId] = useState(statusConfig.statusChatId);
 
-  // Local states for video AI classifier
+  // Only newly entered credentials belong in local input state.
   const [vcEnable, setVcEnable] = useState(vcConfig.enable);
-  const [vcApiBase, setVcApiBase] = useState(vcConfig.apiBase);
-  const [vcApiKey, setVcApiKey] = useState(vcConfig.apiKey);
-  const [vcModel, setVcModel] = useState(vcConfig.model);
+  const [vcApiKey, setVcApiKey] = useState("");
+  const vcApiKeyConfigured =
+    vcConfig.provider === MODELBEST_PROVIDER && vcConfig.apiKeyConfigured === true;
+  const [vcModel, setVcModel] = useState(modelBestVisionModel(vcConfig.model));
+  const [vcTextModel, setVcTextModel] = useState(modelBestTextModel(vcConfig.textModel));
   const [vcMaxFrames, setVcMaxFrames] = useState(vcConfig.maxFrames);
   const [vcNarrativeFrames, setVcNarrativeFrames] = useState(vcConfig.narrativeFrames);
   const [vcTimeout, setVcTimeout] = useState(vcConfig.timeoutSec);
@@ -79,12 +105,8 @@ export function ConfigPanel({
   const [vcTypes, setVcTypes] = useState<ResourceKind[]>(
     vcConfig.resourceTypes,
   );
-  const [vcTranscribe, setVcTranscribe] = useState(vcConfig.transcribe);
   const [vcShareSourceText, setVcShareSourceText] = useState(vcConfig.shareSourceText === true);
   const [vcUseSubtitles, setVcUseSubtitles] = useState(vcConfig.useSubtitles === true);
-  const [vcAudioSeconds, setVcAudioSeconds] = useState(
-    vcConfig.maxAudioSeconds,
-  );
   const [vcOrganize, setVcOrganize] = useState(vcConfig.organizeFolders);
 
   // Connection testing state
@@ -92,6 +114,7 @@ export function ConfigPanel({
     "idle" | "checking" | "success" | "failed"
   >("idle");
   const [testMsg, setTestMsg] = useState("");
+  useEffect(() => { setTestState("idle"); setTestMsg(""); }, [davUrl, davUser, davPass]);
 
   // Notification feedbacks
   const [saveFeedback, setSaveFeedback] = useState(false);
@@ -108,29 +131,45 @@ export function ConfigPanel({
     return () => window.removeEventListener("beforeunload", beforeUnload);
   }, [dirty]);
 
+  const changeSettings = (next: RawSettingsConfig) => {
+    setSettingsDraft(next); setDirty(true); setSaveFeedback(false);
+  };
+  const changeValidation = (path: string, message: string) => {
+    setDraftErrors((previous) => { const next = { ...previous }; if (message) next[path] = message; else delete next[path]; return next; });
+    setDirty(true); setSaveFeedback(false);
+  };
   useEffect(() => {
+    if (!dirty) setSettingsDraft(publicSettingsConfig(rawConfig));
+  }, [rawConfig, dirty]);
+
+  useEffect(() => {
+    if (dirty) return;
     setDavUrl(config.url || "");
     setDavUser(config.username || "");
-    setDavPass(config.password || "");
+    setDavPass("");
     setDavDir(config.remoteDir || "");
-  }, [config]);
+  }, [config, dirty]);
 
   useEffect(() => {
+    if (dirty) return;
     setMediaTypes(rule.mediaTypes || []);
     setSavePathPattern(rule.savePathPattern);
+    setFilePathPrefix(rule.filePathPrefix);
     setGenerateVideoCovers(rule.generateVideoCovers);
-  }, [rule]);
+  }, [rule, dirty]);
 
   useEffect(() => {
+    if (dirty) return;
     setStartupNotificationMode(statusConfig.startupNotificationMode || "off");
     setStatusChatId(statusConfig.statusChatId || "");
-  }, [statusConfig]);
+  }, [statusConfig, dirty]);
 
   useEffect(() => {
+    if (dirty) return;
     setVcEnable(vcConfig.enable === true);
-    setVcApiBase(vcConfig.apiBase || defaultVideoClassifier.apiBase);
-    setVcApiKey(vcConfig.apiKey || "");
-    setVcModel(vcConfig.model || defaultVideoClassifier.model);
+    setVcApiKey("");
+    setVcModel(modelBestVisionModel(vcConfig.model));
+    setVcTextModel(modelBestTextModel(vcConfig.textModel));
     setVcMaxFrames(vcConfig.maxFrames || defaultVideoClassifier.maxFrames);
     setVcNarrativeFrames(vcConfig.narrativeFrames || defaultVideoClassifier.narrativeFrames);
     setVcTimeout(vcConfig.timeoutSec || defaultVideoClassifier.timeoutSec);
@@ -141,18 +180,17 @@ export function ConfigPanel({
       vcConfig.minConfidence ?? defaultVideoClassifier.minConfidence,
     );
     setVcTypes(vcConfig.resourceTypes ?? defaultVideoClassifier.resourceTypes);
-    setVcTranscribe(vcConfig.transcribe);
     setVcShareSourceText(vcConfig.shareSourceText === true);
     setVcUseSubtitles(vcConfig.useSubtitles === true);
-    setVcAudioSeconds(vcConfig.maxAudioSeconds ?? 180);
     setVcOrganize(vcConfig.organizeFolders !== false);
-  }, [vcConfig]);
+  }, [vcConfig, dirty]);
 
   const handleTestConnection = async (e: React.MouseEvent) => {
     e.preventDefault();
-    if (!davUrl || !davUser) {
+    if (readOnly || saving) return;
+    if (!davUrl) {
       setTestState("failed");
-      setTestMsg("错误: 必须填写 WebDAV 服务器地址和账号名！");
+      setTestMsg("请填写 WebDAV 服务器地址。");
       return;
     }
 
@@ -167,6 +205,9 @@ export function ConfigPanel({
           url: davUrl,
           username: davUser,
           password: davPass,
+          use_saved_password: !davPass && settingsDraft._settings?.secrets?.["upload_drive.webdav_password"] === true && !settingsDraft._clear_secrets?.includes("upload_drive.webdav_password") && (() => {
+            try { return new URL(davUrl).origin === new URL(config.url).origin && davUser === config.username; } catch { return false; }
+          })(),
         }),
       });
       const data = await response.json();
@@ -190,6 +231,13 @@ export function ConfigPanel({
 
   const handleSaveAll = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (readOnly || saving) return;
+    if (Object.keys(draftErrors).length) {
+      const [path, message] = Object.entries(draftErrors)[0];
+      setSaveError(message); setSection(settingsSectionForPath(path));
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-setting-path="${path}"]`)?.focus());
+      return;
+    }
     const invalid = e.currentTarget.querySelector<HTMLInputElement>(
       "input:invalid, select:invalid, textarea:invalid",
     );
@@ -208,7 +256,7 @@ export function ConfigPanel({
 
     const nextConfig = {
       ...config,
-      type: "webdav",
+      type: settingsDraft.upload_drive?.upload_adapter ?? config.type,
       url: davUrl,
       username: davUser,
       password: davPass,
@@ -219,6 +267,7 @@ export function ConfigPanel({
       ...rule,
       mediaTypes,
       savePathPattern,
+      filePathPrefix,
       generateVideoCovers,
     } as SyncRule;
 
@@ -229,9 +278,12 @@ export function ConfigPanel({
 
     const nextVcConfig = {
       enable: vcEnable,
-      apiBase: vcApiBase.trim(),
+      provider: MODELBEST_PROVIDER,
+      apiBase: MODELBEST_API_BASE,
       apiKey: vcApiKey.trim(),
-      model: vcModel.trim(),
+      apiKeyConfigured: vcApiKeyConfigured,
+      model: modelBestVisionModel(vcModel),
+      textModel: modelBestTextModel(vcTextModel),
       maxFrames: Number(vcMaxFrames) || defaultVideoClassifier.maxFrames,
       narrativeFrames: Number(vcNarrativeFrames) || defaultVideoClassifier.narrativeFrames,
       timeoutSec: Number(vcTimeout) || defaultVideoClassifier.timeoutSec,
@@ -239,10 +291,11 @@ export function ConfigPanel({
         Number(vcMaxSize) || defaultVideoClassifier.maxVideoSizeMb,
       minConfidence: Number(vcMinConfidence),
       resourceTypes: vcTypes,
-      transcribe: vcTranscribe,
+      transcribe: false,
       shareSourceText: vcShareSourceText,
       useSubtitles: vcUseSubtitles,
-      maxAudioSeconds: Number(vcAudioSeconds) || 180,
+      maxAudioSeconds:
+        Number(vcConfig.maxAudioSeconds) || defaultVideoClassifier.maxAudioSeconds,
       organizeFolders: vcOrganize,
     } as VideoClassifierConfig;
 
@@ -251,53 +304,39 @@ export function ConfigPanel({
       setSection("analysis");
       return;
     }
+    const errors = validateSettings(applyUiSettings(settingsDraft, nextConfig, nextRule));
+    if (errors.length) {
+      setSaveError(errors[0].message); setSection(settingsSectionForPath(errors[0].path));
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-setting-path="${errors[0].path}"]`)?.focus());
+      return;
+    }
     setSaving(true);
     setSaveError("");
     setSaveFeedback(false);
     try {
-      if (onSaveAll)
-        await onSaveAll(nextConfig, nextRule, nextStatusConfig, nextVcConfig);
-      else {
-        onSaveConfig(nextConfig);
-        onSaveRule(nextRule);
-      }
+      const result = await onSaveAll(nextConfig, nextRule, nextStatusConfig, nextVcConfig, settingsDraft);
+      if (!result?.config) throw new Error("后台未返回确认后的公开配置，请重新加载核对保存结果。");
+      setSettingsDraft(publicSettingsConfig(result.config));
+      const restart = result.restart_required;
+      setSaveDetails(Array.isArray(restart) && restart.length ? `以下改动需重连或重启：${restart.join("、")}` : restart === true ? "连接相关改动需重新连接或重启后生效。" : "配置已由后台确认；本页不会自动重连或重启服务。");
+      setDavPass("");
+      setVcApiKey("");
       setSaveFeedback(true);
       setDirty(false);
     } catch (reason) {
+      const errors = (reason as { errors?: Array<{ path: string; message: string }> })?.errors;
+      if (errors?.length) { setSection(settingsSectionForPath(errors[0].path)); requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-setting-path="${errors[0].path}"]`)?.focus()); }
       setSaveError(
-        reason instanceof Error ? reason.message : "保存失败，请重试。",
+        errors?.length ? errors.map((item) => `${item.path}：${item.message}`).join("；") : reason instanceof Error ? reason.message : "保存失败，请重试。",
       );
     } finally {
       setSaving(false);
     }
   };
 
-  const sections = [
-    {
-      id: "storage",
-      label: "云盘连接",
-      icon: Cloud,
-      description: "配置归档文件的位置与云盘连接。",
-    },
-    {
-      id: "rules",
-      label: "下载规则",
-      icon: Settings2,
-      description: "选择要同步的媒体，以及归档方式。",
-    },
-    {
-      id: "analysis",
-      label: "资源分析",
-      icon: Sparkles,
-      description: "先识别类型，再按类别生成内容分析。",
-    },
-    {
-      id: "notifications",
-      label: "通知",
-      icon: Bell,
-      description: "决定启动消息发送到哪里。",
-    },
-  ];
+  const icons = { storage: Cloud, rules: Settings2, connection: Cloud, analysis: Sparkles, notifications: Bell, messages: Settings2, system: Settings2, advanced: Settings2 };
+  const sections = SETTINGS_SECTIONS.map((item) => ({ ...item, icon: icons[item.id] }));
+  const additional = (id: Parameters<typeof AdditionalSettings>[0]["section"]) => <AdditionalSettings section={id} config={settingsDraft} onChange={changeSettings} onValidationChange={changeValidation} onOpenAccounts={onOpenAccounts} />;
   const active = sections.find((item) => item.id === section)!;
   return (
     <form
@@ -349,7 +388,7 @@ export function ConfigPanel({
           </div>
         </header>
         <div className="settings-scroll">
-          <fieldset disabled={saving} className="settings-fields">
+          <fieldset disabled={saving || readOnly} className="settings-fields">
             <section
               hidden={section !== "storage"}
               data-section="storage"
@@ -357,12 +396,18 @@ export function ConfigPanel({
               aria-label="云盘连接设置"
             >
               <div className="section-title">
+                <h2>上传方式与清理</h2>
+                <p>选择实际使用的适配器；未处理的选项保留但不可编辑。</p>
+              </div>
+              {additional("storage")}
+              <div className="section-title">
                 <h2>WebDAV 连接</h2>
-                <p>用于归档文件和浏览真实目录。</p>
+                <p>仅 WebDAV 适配器使用这些连接参数；其他适配器保留配置，但不使用此连接。</p>
               </div>
               <div className="field-grid">
                 <Field
                   label="服务器地址"
+                  path="upload_drive.webdav_url" settings={settingsDraft}
                   wide
                   hint="填写完整的 WebDAV 服务地址。"
                 >
@@ -373,14 +418,14 @@ export function ConfigPanel({
                     placeholder="https://cloud.example.com/dav"
                   />
                 </Field>
-                <Field label="账号">
+                <Field label="账号" path="upload_drive.webdav_username" settings={settingsDraft}>
                   <input
                     autoComplete="username"
                     value={davUser}
                     onChange={(event) => setDavUser(event.target.value)}
                   />
                 </Field>
-                <Field label="密码">
+                <Field label="密码" path="upload_drive.webdav_password" settings={settingsDraft} hint={settingsDraft._settings?.secrets?.["upload_drive.webdav_password"] ? "已配置；留空保存保留现有密码，不回显服务器凭据。" : "尚未配置；仅提交新输入的密码。"}>
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -388,13 +433,21 @@ export function ConfigPanel({
                     onChange={(event) => setDavPass(event.target.value)}
                   />
                 </Field>
-                <Field label="远端根目录" wide hint="资源将归档在这个目录下。">
+                <Field label="远端根目录" path="upload_drive.remote_dir" settings={settingsDraft} wide hint="资源将归档在这个目录下；空字符串表示远端根目录。">
                   <input
                     value={davDir}
                     onChange={(event) => setDavDir(event.target.value)}
                     placeholder="telegram"
                   />
                 </Field>
+              </div>
+              <div className="secret-setting-status">
+                <span className="muted">{settingsDraft._clear_secrets?.includes("upload_drive.webdav_password") ? "已安排清除 WebDAV 密码。" : "WebDAV 密码仅在专用输入框中更新。"}</span>
+                <button type="button" className="text-button" data-clear-secret="upload_drive.webdav_password" disabled={isSettingLocked(settingsDraft, "upload_drive.webdav_password")} onClick={() => {
+                  setDavPass("");
+                  if (settingsDraft._clear_secrets?.includes("upload_drive.webdav_password")) changeSettings({ ...settingsDraft, _clear_secrets: settingsDraft._clear_secrets.filter((path) => path !== "upload_drive.webdav_password") });
+                  else changeSettings(clearSettingSecret(settingsDraft, "upload_drive.webdav_password"));
+                }}>{settingsDraft._clear_secrets?.includes("upload_drive.webdav_password") ? "撤销清除" : "清除已保存的 WebDAV 密码"}</button>
               </div>
               <div className="connection-test">
                 <button
@@ -431,19 +484,15 @@ export function ConfigPanel({
                 <p>选择 Telegram 下载器接收的媒体类型。</p>
               </div>
               <div className="choice-grid">
-                {[
-                  ["photo", "图片"],
-                  ["video", "视频"],
-                  ["document", "文档"],
-                  ["audio", "音乐 / 音频"],
-                  ["voice", "语音消息"],
-                ].map(([key, label]) => (
+                {SUPPORTED_MEDIA_TYPES.map(([key, label]) => (
                   <label
                     key={key}
                     className={`choice-card ${mediaTypes.includes(key as MediaType) ? "chosen" : ""}`}
                   >
                     <input
                       type="checkbox"
+                      data-setting-path="media_types"
+                      disabled={isSettingLocked(settingsDraft, "media_types")}
                       checked={mediaTypes.includes(key as MediaType)}
                       onChange={() => toggleMediaType(key as MediaType)}
                     />
@@ -463,6 +512,8 @@ export function ConfigPanel({
                 <input
                   type="checkbox"
                   aria-label="下载后自动保存视频封面"
+                  data-setting-path="generate_video_covers"
+                  disabled={isSettingLocked(settingsDraft, "generate_video_covers")}
                   checked={generateVideoCovers}
                   onChange={(event) =>
                     setGenerateVideoCovers(event.target.checked)
@@ -490,6 +541,8 @@ export function ConfigPanel({
                     <input
                       type="radio"
                       name="save-pattern"
+                      data-setting-path="file_path_prefix.preset"
+                      disabled={isSettingLocked(settingsDraft, "file_path_prefix")}
                       checked={savePathPattern === key}
                       onChange={() =>
                         setSavePathPattern(key as SyncRule["savePathPattern"])
@@ -504,24 +557,36 @@ export function ConfigPanel({
                   </label>
                 ))}
               </div>
+              <label className={`choice-card ${savePathPattern === "custom" ? "chosen" : ""}`}><input type="radio" name="save-pattern" data-setting-path="file_path_prefix.custom" checked={savePathPattern === "custom"} disabled={isSettingLocked(settingsDraft, "file_path_prefix")} onChange={() => setSavePathPattern("custom")} /><span><strong>自定义 / 保留当前层级</strong><small>原有合法层级不会因保存其他分区而改变。</small></span></label>
+              {savePathPattern === "custom" && <Field label="自定义归档目录层级" hint={`通过下拉行选择目录内容，按顺序组成层级；支持 ${FILE_PATH_TOKENS.join("、")}，可增删、上移 / 下移；空列表为平铺。原有顺序、重复和旧值在主动修改前保留。`}><PathTokensInput value={filePathPrefix} disabled={isSettingLocked(settingsDraft, "file_path_prefix")} onChange={(value) => { setFilePathPrefix(value as FilePathToken[]); setDirty(true); setSaveFeedback(false); }} /></Field>}
+              {additional("rules")}
             </section>
+            <section hidden={section !== "connection"} data-section="connection" className="settings-section" aria-label="Telegram 连接设置"><div className="section-title"><h2>共享连接配置</h2></div>{additional("connection")}</section>
             <section
               hidden={section !== "analysis"}
               data-section="analysis"
               className="settings-section"
               aria-label="资源分析设置"
             >
+              <div className="section-title">
+                <h2>ModelBest 官方服务</h2>
+                <p>当前接入图像/视频与文本，语音转写已停用。</p>
+                <p>
+                  当前可用型号未包含语音识别（ASR）；音频下载、归档和历史结果保持不变。
+                  {" "}<a href={MODELBEST_DOCS_URL} target="_blank" rel="noreferrer">ModelBest 官方 API 文档</a>
+                </p>
+              </div>
               <label className="toggle-row">
                 <span>
                   <strong>启用资源智能分析</strong>
                   <small>
-                    支持视频、图片、音频、文档、压缩包和软件。包含 NSFW
-                    独立分类与细分。
+                    视觉型号分析视频与图片，文本型号分析文档和选取的文本证据。
+                    保留资源类别、NSFW 独立分类与细分。
                   </small>
                 </span>
                 <input
                   type="checkbox"
-                  checked={vcEnable}
+                  data-setting-path="video_classifier.enable" disabled={isSettingLocked(settingsDraft, "video_classifier.enable")} checked={vcEnable}
                   onChange={(event) => setVcEnable(event.target.checked)}
                 />
               </label>
@@ -537,26 +602,54 @@ export function ConfigPanel({
                 </span>
               </div>
               <div className="field-grid">
+                <Field label="服务提供方" hint="ModelBest 官方 API，固定接入。">
+                  <input aria-label="服务提供方" value={MODELBEST_PROVIDER} readOnly />
+                </Field>
                 <Field label="模型服务地址" wide>
                   <input
                     type="url"
-                    value={vcApiBase}
-                    onChange={(event) => setVcApiBase(event.target.value)}
+                    aria-label="模型服务地址"
+                    value={MODELBEST_API_BASE}
+                    readOnly
                   />
                 </Field>
-                <Field label="API Key">
+                <Field
+                  label="API Key" path="video_classifier.api_key" settings={settingsDraft}
+                  wide
+                  hint={vcApiKeyConfigured
+                    ? "已配置 ModelBest Key（服务器或环境变量）。留空保存保留现有配置，输入框始终不回显已保存的密钥。"
+                    : "尚未配置 ModelBest Key。填写官方 Key，或由服务器提供 MODELBEST_API_KEY；输入框不回显服务器密钥。"}
+                >
                   <input
                     type="password"
+                    aria-label="API Key"
                     autoComplete="new-password"
+                    data-key-configured={vcApiKeyConfigured}
                     value={vcApiKey}
                     onChange={(event) => setVcApiKey(event.target.value)}
                   />
                 </Field>
-                <Field label="模型名称">
-                  <input
+                <Field label="视觉型号" path="video_classifier.model" settings={settingsDraft} hint="图像/视频理解默认首选 35B-A3B；1B 用于低延迟。">
+                  <select
+                    aria-label="视觉型号"
                     value={vcModel}
-                    onChange={(event) => setVcModel(event.target.value)}
-                  />
+                    onChange={(event) => setVcModel(modelBestVisionModel(event.target.value))}
+                  >
+                    {MODELBEST_VISION_MODELS.map((model, index) => (
+                      <option key={model} value={model}>{model}{index === 0 ? "（默认首选）" : "（低延迟）"}</option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="文本型号" path="video_classifier.text_model" settings={settingsDraft} hint="用于纯文本证据与资源简介，默认 MiniCPM5-2B。">
+                  <select
+                    aria-label="文本型号"
+                    value={vcTextModel}
+                    onChange={(event) => setVcTextModel(modelBestTextModel(event.target.value))}
+                  >
+                    {MODELBEST_TEXT_MODELS.map((model, index) => (
+                      <option key={model} value={model}>{model}{index === 0 ? "（默认）" : ""}</option>
+                    ))}
+                  </select>
                 </Field>
               </div>
               <div className="section-title">
@@ -580,7 +673,7 @@ export function ConfigPanel({
                   >
                     <input
                       type="checkbox"
-                      checked={vcTypes.includes(kind)}
+                      data-setting-path="video_classifier.resource_types" disabled={isSettingLocked(settingsDraft, "video_classifier.resource_types")} checked={vcTypes.includes(kind)}
                       onChange={() =>
                         setVcTypes((current) =>
                           current.includes(kind)
@@ -595,7 +688,7 @@ export function ConfigPanel({
               </div>
               <div className="field-grid">
                 <Field
-                  label="分类置信度阈值"
+                  label="分类置信度阈值" path="video_classifier.min_confidence" settings={settingsDraft}
                   hint="低于此值的结果进入待确认，不强行归类。"
                 >
                   <input
@@ -609,7 +702,7 @@ export function ConfigPanel({
                     }
                   />
                 </Field>
-                <Field label="单文件分析上限（MB）">
+                <Field label="单文件分析上限（MB）" path="video_classifier.max_file_size_mb" settings={settingsDraft}>
                   <input
                     type="number"
                     min="1"
@@ -627,7 +720,7 @@ export function ConfigPanel({
                 </span>
                 <input
                   type="checkbox"
-                  checked={vcOrganize}
+                  data-setting-path="video_classifier.organize_folders" disabled={isSettingLocked(settingsDraft, "video_classifier.organize_folders")} checked={vcOrganize}
                   onChange={(event) => setVcOrganize(event.target.checked)}
                 />
               </label>
@@ -635,7 +728,7 @@ export function ConfigPanel({
                 <summary>采样与处理参数</summary>
                 <div className="field-grid">
                   <Field
-                    label="分类采样帧数"
+                    label="分类采样帧数" path="video_classifier.max_frames" settings={settingsDraft}
                     hint="分类识别与核验使用的概览帧数；剧情整理另外按下方预算读取时间段画面。"
                   >
                     <input
@@ -648,12 +741,12 @@ export function ConfigPanel({
                       }
                     />
                   </Field>
-                  <Field label="剧情采样帧数" hint="默认24帧，最多8个时间窗，每窗包含局部前后画面；语音在原总秒数预算内对齐采样。更多画面会增加模型费用，仍不等于完整观看。">
+                  <Field label="剧情采样帧数" path="video_classifier.narrative_frames" settings={settingsDraft} hint="默认24帧，最多8个时间窗，每窗包含局部前后画面。更多画面会增加模型费用，仍不等于完整观看；语音转写已停用。">
                     <input type="number" min="6" max="24" value={vcNarrativeFrames}
                       onChange={(event) => setVcNarrativeFrames(Number(event.target.value))} />
                   </Field>
                   <Field
-                    label="请求超时（秒）"
+                    label="请求超时（秒）" path="video_classifier.timeout" settings={settingsDraft}
                     hint="按分类、简介分别计时；临时错误最多重试一次，重试等待上限翻倍（最多 300 秒），可能产生额外模型调用费用。"
                   >
                     <input
@@ -667,38 +760,15 @@ export function ConfigPanel({
                   </Field>
                 </div>
                 <label className="toggle-row compact">
-                  <span>
-                    <strong>启用本地语音转写</strong>
-                    <small>
-                      需要已安装的本地转写依赖，语音证据用于音频和视频分析。
-                    </small>
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={vcTranscribe}
-                    onChange={(event) => setVcTranscribe(event.target.checked)}
-                  />
-                </label>
-                <label className="toggle-row compact">
                   <span><strong>允许将 Telegram 文案用于分析</strong>
-                    <small>默认关闭。开启并保存后，后续分析会将已保存的消息文案发送到当前配置的模型服务作为待核实线索；不附带聊天 ID 或频道名称字段。原文仍独立保存。</small></span>
-                  <input type="checkbox" checked={vcShareSourceText} onChange={(event) => setVcShareSourceText(event.target.checked)} />
+                    <small>默认关闭。开启并保存后，后续分析会将已保存的消息文案发送到 ModelBest 官方服务作为待核实线索；不附带聊天 ID 或频道名称字段。原文仍独立保存。</small></span>
+                  <input type="checkbox" data-setting-path="video_classifier.share_source_text" disabled={isSettingLocked(settingsDraft, "video_classifier.share_source_text")} checked={vcShareSourceText} onChange={(event) => setVcShareSourceText(event.target.checked)} />
                 </label>
                 <label className="toggle-row compact">
                   <span><strong>读取本地字幕用于分析</strong>
-                    <small>开启后优先读取内嵌或同名 SRT/VTT 字幕，并将选取的字幕文本发送到当前模型服务。无可用字幕时按转写设置处理；字幕可能错配，不能直接视为事实。</small></span>
-                  <input type="checkbox" checked={vcUseSubtitles} onChange={(event) => setVcUseSubtitles(event.target.checked)} />
+                    <small>默认关闭。开启后优先读取内嵌或同名 SRT/VTT 字幕，并将选取的字幕文本发送到 ModelBest 官方服务。无可用字幕时仅使用画面与已选文本证据；字幕可能错配，需与其他证据核验。</small></span>
+                  <input type="checkbox" data-setting-path="video_classifier.use_subtitles" disabled={isSettingLocked(settingsDraft, "video_classifier.use_subtitles")} checked={vcUseSubtitles} onChange={(event) => setVcUseSubtitles(event.target.checked)} />
                 </label>
-                <Field label="最大转写时长（秒）">
-                  <input
-                    type="number"
-                    min="1"
-                    value={vcAudioSeconds}
-                    onChange={(event) =>
-                      setVcAudioSeconds(Number(event.target.value))
-                    }
-                  />
-                </Field>
               </details>
             </section>
             <section
@@ -728,6 +798,8 @@ export function ConfigPanel({
                     <input
                       type="radio"
                       name="startup-notification"
+                      data-setting-path="bot_startup_notification_mode"
+                      disabled={isSettingLocked(settingsDraft, "bot_startup_notification_mode")}
                       checked={startupNotificationMode === key}
                       onChange={() =>
                         setStartupNotificationMode(
@@ -744,6 +816,7 @@ export function ConfigPanel({
               </div>
               {startupNotificationMode === "status_chat" && (
                 <Field
+                  path="bot_status_chat_id" settings={settingsDraft}
                   label="状态会话 ID"
                   hint="填写 Bot 有权限发送消息的聊天 ID。"
                 >
@@ -754,7 +827,11 @@ export function ConfigPanel({
                   />
                 </Field>
               )}
+              {additional("notifications")}
             </section>
+            <section hidden={section !== "messages"} data-section="messages" className="settings-section" aria-label="消息处理设置"><div className="section-title"><h2>文案与 Telegram 上传处理</h2></div>{additional("messages")}</section>
+            <section hidden={section !== "system"} data-section="system" className="settings-section" aria-label="系统与访问设置"><div className="section-title"><h2>运行参数与 Web 访问</h2></div>{additional("system")}</section>
+            <section hidden={section !== "advanced"} data-section="advanced" className="settings-section" aria-label="高级配置设置">{additional("advanced")}</section>
           </fieldset>
         </div>
         <footer className="settings-savebar">
@@ -769,7 +846,7 @@ export function ConfigPanel({
                   <Check size={17} />
                   设置已成功保存
                 </span>
-                <p className="muted">连接相关设置需重新连接后生效。</p>
+                <p className="muted">{saveDetails}</p>
               </div>
             ) : (
               <p className="muted">
@@ -781,7 +858,7 @@ export function ConfigPanel({
             id="btn-save-config"
             className="button primary"
             type="submit"
-            disabled={saving}
+            disabled={saving || readOnly}
           >
             {saving ? (
               <RefreshCw size={17} className="spin" />
@@ -801,17 +878,23 @@ function Field({
   children,
   hint,
   wide = false,
+  path,
+  settings,
 }: {
   label: string;
   children: React.ReactNode;
   hint?: string;
   wide?: boolean;
+  path?: string;
+  settings?: RawSettingsConfig;
 }) {
+  const override = settings && path ? settingOverride(settings, path) : undefined;
+  const control = path && React.isValidElement(children) ? React.cloneElement(children as React.ReactElement<any>, { "data-setting-path": path, ...(override ? { disabled: true, ...(!isSecretSetting(path) && override.value !== undefined ? { value: override.value } : {}) } : {}) }) : children;
   return (
     <label className={`form-field ${wide ? "field-wide" : ""}`}>
       <span>{label}</span>
-      {children}
-      {hint && <small>{hint}</small>}
+      {control}
+      {override ? <small>由 {override.source} 覆盖；显示实际生效值，此项只读。</small> : hint && <small>{hint}</small>}
     </label>
   );
 }

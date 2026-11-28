@@ -9,6 +9,9 @@ __pycache__
 *.pyd
 .Python
 .env
+*.env
+.cache
+.venv-linux
 env/
 venv/
 ENV/

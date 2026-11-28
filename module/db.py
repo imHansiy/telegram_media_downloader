@@ -225,6 +225,39 @@ class DB:
                     self._reconnect()
         return None
 
+    def compare_and_set_setting(self, key, expected, value):
+        """Atomically replace one JSON setting on an independent connection.
+
+        This is a SQL comparison, not a lock around the shared connection used
+        by workers. False means another writer changed the row; exceptions mean
+        no commit was acknowledged. Account/progress rows are not touched.
+        """
+        if not self.dsn:
+            raise RuntimeError("database_not_configured")
+        connection = psycopg2.connect(self.dsn)
+        try:
+            with connection.cursor() as cursor:
+                if expected is None:
+                    cursor.execute(
+                        "INSERT INTO settings (key, value) VALUES (%s, %s) "
+                        "ON CONFLICT (key) DO NOTHING RETURNING key",
+                        (key, Json(value)),
+                    )
+                else:
+                    cursor.execute(
+                        "UPDATE settings SET value = %s WHERE key = %s "
+                        "AND value = %s::jsonb RETURNING key",
+                        (Json(value), key, Json(expected)),
+                    )
+                updated = cursor.fetchone() is not None
+            connection.commit()
+            return updated
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def save_setting(self, key, value):
         if not self.conn:
             return

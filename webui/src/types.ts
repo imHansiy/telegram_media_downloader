@@ -29,30 +29,49 @@ export interface TelegramAccount {
   botAccess?: BotAccessConfig;
 }
 
-export type MediaType = "photo" | "video" | "document" | "audio" | "voice";
+export type MediaType = "photo" | "video" | "document" | "audio" | "voice" | "video_note";
+export type FilePathToken = "chat_title" | "media_datetime" | "media_type";
+export type FileNameToken = "message_id" | "file_name" | "caption";
+export type UploadAdapter = "webdav" | "rclone" | "aligo";
 
 export interface SyncRule {
-  id: string;
-  sourceType: "channel" | "group" | "all";
-  targetChannels: string[]; // List of telegram usernames or group IDs
   mediaTypes: MediaType[];
-  minSizeMb: number;
-  maxSizeMb: number;
-  savePathPattern: "channel_media" | "channel_date" | "date_channel";
-  autoSync: boolean;
+  savePathPattern: "channel_media" | "channel_date" | "date_channel" | "custom";
+  filePathPrefix: FilePathToken[];
   generateVideoCovers: boolean;
-  dateThreshold: string; // ISO date string
 }
 
 export interface CloudStorageConfig {
-  type: "webdav" | "onedrive" | "s3";
+  // Unknown historical adapters are retained until explicitly changed.
+  type: UploadAdapter | (string & {});
   url: string;
   username: string;
-  password?: string;
-  bucket?: string;
+  password?: string; // Newly entered only; stored credentials are never echoed.
   remoteDir: string;
-  downloadRateLimitKb: number; // 0 for unlimited
-  uploadRateLimitKb: number; // 0 for unlimited
+}
+
+export interface SettingsMetadata {
+  revision?: string;
+  secrets?: Record<string, boolean>;
+  overrides?: Record<string, { source: string; value?: unknown }>;
+  restart_fields?: string[];
+}
+
+export interface RawSettingsConfig {
+  [key: string]: any;
+  _settings?: SettingsMetadata;
+  _clear_secrets?: string[];
+}
+
+export interface SettingsFieldError {
+  path: string;
+  message: string;
+}
+
+export interface SettingsSaveResult {
+  config: RawSettingsConfig;
+  changed_fields?: string[];
+  restart_required?: string[] | boolean;
 }
 
 export type BotAccessMode = "self" | "allowed" | "public";
@@ -64,11 +83,24 @@ export interface BotAccessConfig {
 
 export type BotStartupNotificationMode = "off" | "admin" | "status_chat";
 
+export const MODELBEST_PROVIDER = "modelbest";
+export const MODELBEST_API_BASE = "https://api.modelbest.ai/v1";
+export const MODELBEST_DOCS_URL =
+  "https://platform.modelbest.ai/console/docs/api/multimodal";
+export const MODELBEST_VISION_MODELS = [
+  "MiniCPM-V-4.7-35B-A3B",
+  "MiniCPM-V-4.7-1B",
+] as const;
+export const MODELBEST_TEXT_MODELS = ["MiniCPM5-2B", "MiniCPM5-1B"] as const;
+
 export interface VideoClassifierConfig {
   enable: boolean;
+  provider: "modelbest";
   apiBase: string;
-  apiKey: string;
-  model: string;
+  apiKey: string; // Only a newly entered key; server credentials are never echoed.
+  apiKeyConfigured: boolean;
+  model: string; // Visual model.
+  textModel: string;
   maxFrames: number;
   narrativeFrames: number;
   timeoutSec: number;
@@ -84,9 +116,12 @@ export interface VideoClassifierConfig {
 
 export const defaultVideoClassifier: VideoClassifierConfig = {
   enable: false,
-  apiBase: "https://api.openai.com/v1",
+  provider: MODELBEST_PROVIDER,
+  apiBase: MODELBEST_API_BASE,
   apiKey: "",
-  model: "gpt-4o-mini",
+  apiKeyConfigured: false,
+  model: MODELBEST_VISION_MODELS[0],
+  textModel: MODELBEST_TEXT_MODELS[0],
   maxFrames: 6,
   narrativeFrames: 24,
   timeoutSec: 60,

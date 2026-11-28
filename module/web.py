@@ -38,6 +38,10 @@ from module.bot import (
     handle_download_bot_webhook_update,
 )
 from module.db import db
+from module.settings import (
+    RESTART_FIELDS, canonical_config, changed_fields, config_revision,
+    prepare_config, public_config, settings_projection,
+)
 from module.profiles import (
     clear_profile_session,
     create_profile,
@@ -91,6 +95,8 @@ _stop_runtime_callback = None
 _runtime_status_callback = None
 _update_runtime_config_callback = None
 _retry_upload_callback = None
+_settings_save_lock = threading.Lock()
+_CONFIG_UNSET = object()
 
 
 class User(UserMixin):
@@ -181,44 +187,88 @@ def _resolve_api_credentials(data: dict | None = None, config_data: dict | None 
     return api_id, api_hash, request_supplied and bool(request_api_id and request_api_hash)
 
 
+def _raw_current_config(stored_config=_CONFIG_UNSET) -> dict:
+    """Private full config for credentials and read/modify/write operations."""
+    if stored_config is _CONFIG_UNSET:
+        stored_config = db.load_setting("config") if db.conn else None
+    current = stored_config if isinstance(stored_config, dict) and stored_config else {}
+    if not current and _app_instance:
+        current = _app_instance.config or {}
+    return copy.deepcopy(current)
+
+
 def _load_current_config() -> dict:
-    """Load the downloader configuration shared by every Telegram account."""
-    current_config = {}
-    if db.conn:
-        current_config = db.load_setting("config") or {}
+    """Public projection only: credentials never reach page/bootstrap payloads."""
+    return public_config(_raw_current_config())
 
-    if not current_config and _app_instance:
-        current_config = _app_instance.config or {}
 
-    return current_config
+def _config_error(errors, *, status_code=400, message="配置校验失败"):
+    return {"status": "error", "message": message, "errors": errors, "status_code": status_code}
+
+
+def _config_save_response(result):
+    status_code = result.get("status_code", 200)
+    return jsonify(result), status_code
 
 
 def _save_current_config(new_config: dict) -> dict:
-    """Persist the shared downloader config and apply it to every runtime."""
+    """Validate a merged candidate, atomically persist, then apply safe options.
+
+    No account/session/history settings are written. Connection-level options
+    are reported as pending reconnect instead of claiming clients were rebuilt.
+    """
     if not db.conn:
-        return {"status": "error", "message": "Database not connected"}
+        return _config_error([{"path": "config", "message": "Database not connected"}], status_code=503)
+    with _settings_save_lock:
+        stored = db.load_setting("config")
+        for attempt in range(3):
+            previous = _raw_current_config(stored)
+            candidate, errors = prepare_config(new_config, previous)
+            if errors:
+                conflict = any(item["path"] == "_settings.revision" for item in errors)
+                return _config_error(errors, status_code=409 if conflict else 400)
+            before = settings_projection(canonical_config(previous))
+            after = settings_projection(canonical_config(candidate))
+            changed = changed_fields(before, after)
+            restart_required = [field for field in RESTART_FIELDS if any(path == field or path.startswith(field + ".") for path in changed)]
+            if not changed:
+                return {"status": "success", "message": "配置未改变。", "config": public_config(previous), "changed_fields": [], "restart_required": []}
+            try:
+                committed = db.compare_and_set_setting("config", stored, candidate)
+            except Exception as error:
+                logging.getLogger(__name__).warning("Settings persistence failed (%s)", type(error).__name__)
+                return _config_error([{"path": "config", "message": "配置写入失败，原配置已保留"}], status_code=503)
+            if committed:
+                break
+            latest = db.load_setting("config")
+            # Progress-only changes are not stale settings. Re-merge against the
+            # newest raw cursor snapshot and retry the atomic SQL comparison.
+            if attempt < 2 and config_revision(_raw_current_config(latest)) == config_revision(previous):
+                stored = latest
+                continue
+            return _config_error([{"path": "_settings.revision", "message": "配置已被其他写入更新，请重新加载后保存"}], status_code=409)
 
-    db.save_setting("config", new_config)
-
-    if _app_instance:
-        print("DEBUG: [web] Updating shared in-memory config from Web UI")
-        _app_instance.config = new_config
-        _app_instance.assign_config(new_config)
-        _sync_web_login_secret()
-
-    if _update_runtime_config_callback:
-        # 运行中的账号全部热更新；未运行账号会在下次启动时读取同一份全局配置。
-        for profile in get_profiles():
-            _update_runtime_config_callback(profile["id"], new_config)
-
-    return {
-        "status": "success",
-        "message": (
-            "Config saved and applied in memory. Connection-level changes such as "
-            "API credentials, bot token, web host, and web port still require "
-            "reconnect/restart."
-        ),
-    }
+        application_warnings = []
+        if _app_instance:
+            try:
+                _app_instance.config = copy.deepcopy(candidate)
+                _app_instance.assign_config(_app_instance.config)
+                _sync_web_login_secret()
+            except Exception as error:
+                application_warnings.append("共享运行态需重启以加载已保存配置")
+                logging.getLogger(__name__).warning("Settings runtime refresh failed (%s)", type(error).__name__)
+        if _update_runtime_config_callback:
+            for profile in get_profiles():
+                try:
+                    _update_runtime_config_callback(profile["id"], copy.deepcopy(candidate))
+                except Exception as error:
+                    application_warnings.append("一个账号运行态需重新连接以加载已保存配置")
+                    logging.getLogger(__name__).warning("Settings account refresh failed (%s)", type(error).__name__)
+        return {
+            "status": "success", "message": "配置已保存；连接级设置需重新连接或重启。" if restart_required else "配置已保存，后续任务使用新设置。",
+            "config": public_config(candidate), "changed_fields": changed,
+            "restart_required": restart_required, "warnings": application_warnings,
+        }
 
 
 def _bot_access_from_config(config: dict | None) -> dict:
@@ -359,7 +409,7 @@ def run_web_server(app: Application):
     """
     _flask_app.config["TEMPLATES_AUTO_RELOAD"] = True
     get_flask_app().run(
-        app.web_host, app.web_port, debug=True, use_reloader=True
+        app.web_host, app.web_port, debug=True, use_reloader=False
     )
 
 
@@ -459,7 +509,7 @@ def config():
             else:
                 new_config = payload.get("config", payload)
 
-            return jsonify(_save_current_config(new_config))
+            return _config_save_response(_save_current_config(new_config))
         except Exception as e:
             return jsonify({"status": "error", "message": str(e)})
 
@@ -603,7 +653,7 @@ def api_config():
     if not isinstance(new_config, dict):
         return jsonify({"status": "error", "message": "Invalid config payload"}), 400
 
-    return jsonify(_save_current_config(new_config))
+    return _config_save_response(_save_current_config(new_config))
 
 
 @_flask_app.route("/api/account/status")
@@ -1373,7 +1423,7 @@ def api_profiles_bot_access(profile_id=None):
             get_profile(profile_id)
 
         next_config = _apply_bot_access_to_config(
-            _load_current_config(), mode, allowed_users
+            _raw_current_config(), mode, allowed_users
         )
         result = (
             _save_profile_config(profile_id, next_config)
@@ -1387,7 +1437,7 @@ def api_profiles_bot_access(profile_id=None):
             {
                 "success": True,
                 "message": "Bot access saved.",
-                "config": next_config,
+                "config": public_config(next_config),
                 "botAccess": _bot_access_from_config(next_config),
                 "account": _get_telegram_account_status(),
             }
@@ -1524,7 +1574,7 @@ def api_account_send_code():
         if target_profile_id and not create_profile_flag:
             get_profile(target_profile_id)
 
-        config_data = _load_current_config()
+        config_data = _raw_current_config()
         api_id, api_hash, request_api_supplied = _resolve_api_credentials(data, config_data)
         if not api_id or not api_hash:
             return jsonify({"success": False, "message": "api_id or api_hash is missing."}), 400
@@ -1759,7 +1809,7 @@ def _save_session_and_start_runtime(client):
     create_new_profile = bool(session.pop("login_create_profile", False))
     login_api_id = session.pop("login_api_id", None)
     login_api_hash = session.pop("login_api_hash", None)
-    profile_config = _load_current_config()
+    profile_config = _raw_current_config()
     if login_api_id and login_api_hash:
         profile_config = dict(profile_config)
         profile_config["api_id"] = login_api_id
@@ -1888,7 +1938,7 @@ def tg_login():
             if not saved_session:
                 return "Error: No saved Telegram session found."
 
-            config = _load_current_config()
+            config = _raw_current_config()
             api_id, api_hash, _ = _resolve_api_credentials(config_data=config)
             if not api_id or not api_hash:
                 return "Error: api_id or api_hash not found. Please set them in Config page first."
@@ -1933,7 +1983,7 @@ def tg_login():
                 _client = None
 
             # 1. Ensure we have api_id and api_hash
-            config = _load_current_config()
+            config = _raw_current_config()
             api_id, api_hash, _ = _resolve_api_credentials(config_data=config)
 
             if not api_id or not api_hash:
