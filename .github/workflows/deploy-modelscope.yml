@@ -39,7 +39,15 @@ jobs:
           git lfs install --local
 
           TIMESTAMP=$(date +%Y%m%d-%H%M%S)
-          sed -i "s/Deploy cache bust:.*/Deploy cache bust: ${TIMESTAMP}/" Dockerfile || true
+          # Only replace the timestamp itself: the line ends with a closing quote
+          # and a continuation backslash, which a greedy match would delete and
+          # make the Dockerfile unparsable ("unknown instruction: &&").
+          sed -i -E "s/(Deploy cache bust: )[^\"]*/\\1${TIMESTAMP}/" Dockerfile || true
+          grep -q "Deploy cache bust: ${TIMESTAMP}\" " Dockerfile || {
+            echo "::error::cache-bust rewrite produced an invalid Dockerfile line"
+            sed -n '6,9p' Dockerfile
+            exit 1
+          }
           git commit -am "chore(deploy): bust modelscope build cache [skip ci]" || true
 
           # Keep the token inside the remote configuration, never in argv.
