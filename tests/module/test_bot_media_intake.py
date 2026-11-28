@@ -9,51 +9,34 @@ from unittest import mock
 import module.bot as bot_module
 
 
-class FakeClient:
-    def __init__(self, message):
-        self.message = message
-        self.requested = []
+class MediaIntakeTest(unittest.TestCase):
+    def test_worker_thread_is_started_for_a_media_message(self):
+        bot = SimpleNamespace(app=SimpleNamespace(bot_token="token"),
+                              _bot_api_media_worker=lambda *args: None)
+        message = {"video": {"file_id": "abc"}}
+        with mock.patch.object(bot_module.threading, "Thread") as thread:
+            self.assertTrue(bot_module.DownloadBot.queue_bot_api_media(bot, message, 42, 7))
+        self.assertTrue(thread.return_value.start.called)
 
-    async def get_messages(self, chat_id, message_id):
-        self.requested.append((chat_id, message_id))
-        return self.message
+    def test_without_a_bot_token_nothing_is_started(self):
+        bot = SimpleNamespace(app=SimpleNamespace(bot_token=""))
+        self.assertFalse(bot_module.DownloadBot.queue_bot_api_media(bot, {"video": {}}, 42, 7))
 
+    def test_file_reference_prefers_real_media_over_photo(self):
+        message = {"photo": [{"file_id": "small"}],
+                   "document": {"file_id": "doc", "file_name": "clip.mp4"}}
+        ref, kind = bot_module.DownloadBot._bot_api_file_ref(message)
+        self.assertEqual("doc", ref["file_id"])
+        self.assertEqual("document", kind)
 
-def media_message(media="video"):
-    payload = SimpleNamespace(file_id="abc", file_size=1024)
-    return SimpleNamespace(id=356, empty=False, chat=SimpleNamespace(id=42),
-                           from_user=SimpleNamespace(id=42), media=SimpleNamespace(value=media),
-                           video=payload, document=None, photo=None, audio=None,
-                           voice=None, video_note=None)
+    def test_largest_photo_is_used_when_only_photos_exist(self):
+        message = {"photo": [{"file_id": "small"}, {"file_id": "large"}]}
+        ref, kind = bot_module.DownloadBot._bot_api_file_ref(message)
+        self.assertEqual("large", ref["file_id"])
+        self.assertEqual("photo", kind)
 
-
-class BotMediaIntakeTest(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.downloads = []
-
-        async def fake_direct(download_bot, chat_id, message, download_message, client=None):
-            self.downloads.append((chat_id, message.id))
-
-        self.patch = mock.patch.object(bot_module, "direct_download", side_effect=fake_direct)
-        self.patch.start()
-        self.addCleanup(self.patch.stop)
-
-    async def test_media_message_is_queued_through_the_existing_download_path(self):
-        bot = SimpleNamespace(client=FakeClient(media_message()))
-        queued = await bot_module.DownloadBot.download_bot_api_media(bot, 42, 356)
-        self.assertTrue(queued)
-        self.assertEqual([(42, 356)], self.downloads)
-
-    async def test_missing_message_or_absent_media_is_not_queued(self):
-        for message in (None, SimpleNamespace(id=1, empty=True, media=None),
-                        SimpleNamespace(id=2, empty=False, media=None)):
-            bot = SimpleNamespace(client=FakeClient(message))
-            self.assertFalse(await bot_module.DownloadBot.download_bot_api_media(bot, 42, 1))
-        self.assertEqual([], self.downloads)
-
-    async def test_client_absence_is_reported_instead_of_crashing(self):
-        bot = SimpleNamespace(client=None)
-        self.assertFalse(await bot_module.DownloadBot.download_bot_api_media(bot, 42, 1))
+    def test_message_without_downloadable_file_is_ignored(self):
+        self.assertEqual((None, None), bot_module.DownloadBot._bot_api_file_ref({"text": "hi"}))
 
 
 if __name__ == "__main__":
