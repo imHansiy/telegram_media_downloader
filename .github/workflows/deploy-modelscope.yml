@@ -11,6 +11,9 @@ jobs:
   deploy:
     name: Sync & Deploy to ModelScope
     runs-on: ubuntu-latest
+    concurrency:
+      group: modelscope-deploy
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,24 +21,63 @@ jobs:
           fetch-depth: 0
           lfs: true
 
-      - name: Push to ModelScope Studio
+      - name: Sync and deploy to ModelScope Studio
         env:
-          MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_API_TOKEN || '3fa72e58-5448-4c6e-8f71-185a21bd9055' }}
+          # ModelScope Studio 的 master 是受保护分支，禁止 force push。
+          # 必须先合并 Studio 侧历史，再普通推送，然后调用部署接口。
+          MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_API_TOKEN }}
+          STUDIO_REPO: u09f26e1c/telegram-media-downloader
         run: |
+          set -euo pipefail
+          if [ -z "${MODELSCOPE_TOKEN:-}" ]; then
+            echo "::error::MODELSCOPE_API_TOKEN is not configured; refusing to deploy."
+            exit 1
+          fi
+
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git lfs install --local
 
           TIMESTAMP=$(date +%Y%m%d-%H%M%S)
           sed -i "s/Deploy cache bust:.*/Deploy cache bust: ${TIMESTAMP}/" Dockerfile || true
           git commit -am "chore(deploy): bust modelscope build cache [skip ci]" || true
 
-          echo "Pushing code to ModelScope International Studio..."
-          git push --force "https://oauth2:${MODELSCOPE_TOKEN}@www.modelscope.ai/studios/u09f26e1c/telegram-media-downloader.git" HEAD:master
+          # 令牌只放进 remote，避免出现在命令行输出里。
+          git remote remove modelscope 2>/dev/null || true
+          git remote add modelscope "https://oauth2:${MODELSCOPE_TOKEN}@www.modelscope.ai/studios/${STUDIO_REPO}.git"
+
+          echo "Fetching ModelScope Studio master..."
+          git fetch --no-tags modelscope master
+
+          echo "Merging ModelScope Studio history (keep this repository's code)..."
+          if git merge --allow-unrelated-histories --no-edit modelscope/master; then
+            echo "Merged cleanly."
+          else
+            echo "Conflicts detected; keeping this repository's files."
+            git checkout --ours .
+            git add -A
+            git commit -m "chore(deploy): keep GitHub source when syncing to ModelScope" || true
+          fi
+
+          echo "Pushing to ModelScope Studio master (fast-forward, no force)..."
+          git push modelscope HEAD:master
 
           echo "Triggering ModelScope deploy API..."
-          curl -s -X POST \
+          curl -sS -X POST \
             -H "Authorization: Bearer ${MODELSCOPE_TOKEN}" \
             -H "Accept: application/json" \
-            "https://www.modelscope.ai/openapi/v1/studios/u09f26e1c/telegram-media-downloader/deploy" || true
-
-          echo "Successfully triggered ModelScope Studio deployment!"
+            "https://www.modelscope.ai/openapi/v1/studios/${STUDIO_REPO}/deploy" \
+            -o /tmp/deploy.json -w '%{http_code}\n'
+          head -c 400 /tmp/deploy.json || true
+          echo
+          python3 - <<'PY'
+import json, sys
+try:
+    data = json.load(open('/tmp/deploy.json'))
+except Exception:
+    sys.exit(0)
+if data.get('success') is False:
+    print('::error::ModelScope deploy API rejected the request')
+    sys.exit(1)
+PY
+          echo "ModelScope Studio deployment triggered."
