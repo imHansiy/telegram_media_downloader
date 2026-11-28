@@ -515,6 +515,7 @@ def _persist_terminal_failure(
     profile_id: str = None,
     error: str = "",
     local_complete: bool = False,
+    upload_failure: dict = None,
 ):
     """Write a terminal failure row shared by download/upload failure paths."""
     global _download_result
@@ -552,6 +553,8 @@ def _persist_terminal_failure(
         }
     )
 
+    if upload_failure is not None:
+        item["upload_failure"] = dict(upload_failure)
     if db.conn:
         db.save_setting("download_history", _download_result)
     return item
@@ -588,6 +591,7 @@ def mark_upload_failed(
     task_id: int = 0,
     profile_id: str = None,
     error: str = "",
+    upload_failure: dict = None,
 ):
     """Persist local-complete / cloud-upload failure separately from download failure.
 
@@ -604,7 +608,14 @@ def mark_upload_failed(
         profile_id=profile_id,
         error=error or "WebDAV 上传失败；本地文件已保留",
         local_complete=True,
+        upload_failure=upload_failure,
     )
+
+
+def has_nonretryable_upload_failure(record) -> bool:
+    """Permanent protocol failures stay visible but are never auto-requeued."""
+    failure = record.get("upload_failure") if isinstance(record, dict) else None
+    return isinstance(failure, dict) and failure.get("nonretryable") is True
 
 
 def is_retryable_failure_state(state: str) -> bool:
@@ -647,10 +658,11 @@ def clear_upload_auto_retry_count(
         return
     if profile_id and item.get("profile_id") not in (profile_id, None, ""):
         return
-    if "upload_auto_retry_count" not in item and "upload_auto_retry_at" not in item:
+    if not any(key in item for key in ("upload_auto_retry_count", "upload_auto_retry_at", "upload_failure")):
         return
     item.pop("upload_auto_retry_count", None)
     item.pop("upload_auto_retry_at", None)
+    item.pop("upload_failure", None)
     if db.conn:
         db.save_setting("download_history", _download_result)
 
@@ -671,6 +683,7 @@ def prepare_download_retry(
     # 重置只清理失败终态；已下载字节数和本地文件继续保留，重新入队后优先复用完整文件。
     item["state"] = "pending"
     item["error"] = ""
+    item.pop("upload_failure", None)
     item["download_speed"] = 0
     item["end_time"] = time.time()
     if db.conn:

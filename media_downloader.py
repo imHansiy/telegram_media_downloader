@@ -21,6 +21,7 @@ from rich.logging import RichHandler
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import register_admin_user_id, start_download_bot, stop_download_bot
 from module.cloud_drive import CloudDrive
+from module.webdav_errors import WebDAVUploadFailure
 from module.db import db
 from module.resource_analysis import analyze_resource, detect_resource_kind
 from module.resource_analysis.service import analysis_status
@@ -37,6 +38,7 @@ from module.download_stat import (
     get_pending_downloads,
     get_task_state,
     get_upload_auto_retry_count,
+    has_nonretryable_upload_failure,
     mark_download_failed,
     mark_upload_failed,
     prepare_download_retry,
@@ -699,6 +701,7 @@ async def download_media(
     task_start_time: float = time.time()
     media_size = 0
     _media = None
+    upload_failure = None
     # resume 入队的消息已经是完整 get_messages 结果；重复拉取会再走一次
     # channels.getMessages，慢且偶发挂起。已有 chat 上下文时直接复用。
     _fetch_timeout_sec = 45
@@ -770,7 +773,10 @@ async def download_media(
                             f"{_t('already download,download skipped')}.\n"
                         )
                         # 本地完整时不能直接 Success 返回：WebDAV 场景还要继续上传/重传。
-                        if runtime_app.cloud_drive_config.upload_adapter != "webdav":
+                        if (
+                            runtime_app.cloud_drive_config.upload_adapter != "webdav"
+                            or not runtime_app.cloud_drive_config.enable_upload_file
+                        ):
                             await _prepare_video_cover(file_name, file_name, _media, runtime_app, _type)
                             return DownloadStatus.SuccessDownload, file_name
             else:
@@ -801,6 +807,12 @@ async def download_media(
             f"cleaning pending record to avoid resume loop"
         )
         if getattr(node, "chat_id", None) and getattr(message, "id", None):
+            resumed = await _upload_only_completed_task(
+                runtime_app, node, message,
+                (get_download_result().get(node.chat_id) or {}).get(message.id),
+            )
+            if resumed is not None:
+                return resumed
             remove_pending_download(node.chat_id, message.id, node.profile_id)
         return DownloadStatus.SkipDownload, None
 
@@ -872,24 +884,36 @@ async def download_media(
                     )
                 saved_cover = await _prepare_video_cover(temp_download_path, file_name, _media, runtime_app, _type)
 
-            if runtime_app.cloud_drive_config.upload_adapter == "webdav":
+            if (
+                runtime_app.cloud_drive_config.upload_adapter == "webdav"
+                and runtime_app.cloud_drive_config.enable_upload_file
+            ):
                 logger.info(f"Uploading completed local file to WebDAV: {ui_file_name}")
-                success = await CloudDrive.webdav_upload_stream(
-                    runtime_app.cloud_drive_config,
-                    runtime_app.save_path,
-                    file_name,
-                    local_file_stream_factory(temp_download_path),
-                    media_size,
-                    progress_callback=update_upload_stat,
-                    progress_args=(
-                        message_id,
-                        ui_file_name,
-                        task_start_time,
-                        node,
-                        client,
-                        True,
-                    ),
-                )
+                try:
+                    success = await CloudDrive.webdav_upload_stream(
+                        runtime_app.cloud_drive_config,
+                        runtime_app.save_path,
+                        file_name,
+                        local_file_stream_factory(temp_download_path),
+                        media_size,
+                        progress_callback=update_upload_stat,
+                        progress_args=(
+                            message_id,
+                            ui_file_name,
+                            task_start_time,
+                            node,
+                            client,
+                            True,
+                        ),
+                        # Fixed-length file streaming: the WebDAV gateway resets
+                        # long chunked uploads, so upload straight from disk.
+                        local_path=str(temp_download_path),
+                    )
+                except WebDAVUploadFailure as failure:
+                    upload_failure = failure
+                    last_error = str(failure)
+                    logger.error("WebDAV upload stopped: {}", last_error)
+                    break
                 if not success:
                     last_error = "WebDAV upload failed; local completed file retained"
                     # 单次任务内继续外层重试；全部失败后再进入延迟自动重传。
@@ -919,7 +943,10 @@ async def download_media(
                         node.task_id,
                         node.profile_id,
                     )
-                    if runtime_app.cloud_drive_config.upload_adapter == "webdav":
+                    if (
+                        runtime_app.cloud_drive_config.upload_adapter == "webdav"
+                        and runtime_app.cloud_drive_config.enable_upload_file
+                    ):
                         try:
                             record = get_download_result().get(node.chat_id, {}).get(message.id, {})
                             entries = history_entries({node.chat_id: {message.id: record}},
@@ -1001,10 +1028,13 @@ async def download_media(
             node.task_id,
             node.profile_id,
             last_error,
+            upload_failure=upload_failure.as_dict() if upload_failure else None,
         )
+        if upload_failure and upload_failure.nonretryable:
+            remove_pending_download(node.chat_id, message.id, node.profile_id)
         # 任务级延迟自动重传：复用本地完整文件，无需用户手动点重置。
         schedule_fn = getattr(runtime_app, "schedule_upload_auto_retry", None)
-        if callable(schedule_fn):
+        if callable(schedule_fn) and not (upload_failure and upload_failure.nonretryable):
             try:
                 schedule_fn(
                     node.chat_id,
@@ -1029,6 +1059,89 @@ async def download_media(
             last_error,
         )
     return DownloadStatus.FailedDownload, None
+
+
+
+async def _upload_only_completed_task(runtime_app, node, message, record):
+    """Upload the already complete local file when a resume shell has no media.
+
+    A resumed Telegram message can arrive without media fields. If the file was
+    fully downloaded before, skipping the task would silently drop a completed
+    download, so the upload is finished from the local file instead.
+    """
+    if not record:
+        return None
+    drive = getattr(runtime_app, "cloud_drive_config", None)
+    if drive is None or drive.upload_adapter != "webdav" or not drive.enable_upload_file:
+        return None
+    size = int(record.get("total_size") or 0)
+    final_name = record.get("file_name") or ""
+    if not final_name or size <= 0:
+        return None
+    temp_name = os.path.join(
+        getattr(runtime_app, "temp_save_path", "temp"),
+        str(node.chat_id),
+        os.path.basename(final_name),
+    )
+    local = None
+    for candidate in (final_name, temp_name):
+        try:
+            if _is_exist(candidate) and os.path.getsize(candidate) == size:
+                local = candidate
+                break
+        except OSError:
+            continue
+    if not local:
+        return None
+
+    ui_name = os.path.basename(final_name)
+    logger.info(
+        f"Message[{message.id}]: upload-only resume from complete local file"
+    )
+
+    def factory():
+        async def stream():
+            with open(local, "rb") as source:
+                while chunk := source.read(TELEGRAM_CHUNK_SIZE):
+                    yield chunk
+                    await asyncio.sleep(0)
+        return stream()
+
+    try:
+        success = await CloudDrive.webdav_upload_stream(
+            drive,
+            runtime_app.save_path,
+            final_name,
+            factory,
+            size,
+            progress_callback=update_upload_stat,
+            progress_args=(message.id, ui_name, time.time(), node, None, True),
+            local_path=local,
+        )
+    except WebDAVUploadFailure as failure:
+        mark_upload_failed(
+            node.chat_id, message.id, ui_name, size, node.task_id, node.profile_id,
+            str(failure), upload_failure=failure.as_dict(),
+        )
+        if failure.nonretryable:
+            remove_pending_download(node.chat_id, message.id, node.profile_id)
+        return DownloadStatus.FailedDownload, None
+    if not success:
+        mark_upload_failed(
+            node.chat_id, message.id, ui_name, size, node.task_id, node.profile_id,
+            "WebDAV upload failed; local completed file retained",
+        )
+        return DownloadStatus.FailedDownload, None
+
+    verify_and_save_download(
+        node.chat_id, message.id, ui_name, size, node.task_id, node.profile_id
+    )
+    clear_upload_auto_retry_count(node.chat_id, message.id, node.profile_id)
+    remove_pending_download(node.chat_id, message.id, node.profile_id)
+    if local != final_name:
+        _move_to_download_path(local, final_name)
+    return DownloadStatus.SuccessDownload, final_name
+
 
 
 def _load_config():
@@ -1177,6 +1290,11 @@ async def download_all_chat(
             message_id = item.get("message_id")
             file_name = item.get("file_name", "unknown")
             if chat_id and message_id:
+                saved = (get_download_result().get(int(chat_id)) or {}).get(int(message_id)) or {}
+                if has_nonretryable_upload_failure(saved):
+                    remove_pending_download(chat_id, message_id, profile_id)
+                    logger.info("Pending resume skipped: permanent WebDAV upload failure")
+                    continue
                 try:
                     logger.info(
                         f"Resuming download: chat={chat_id}, msg={message_id}, file={file_name}"
@@ -1365,17 +1483,11 @@ def main():
         runtime_app: Application, file_name: str
     ) -> str:
         """Derive WebDAV remote path the same way the dashboard projection does."""
-        local_path = (file_name or "").replace("\\", "/")
         save_path = getattr(runtime_app, "save_path", "") or ""
-        relative_path = CloudDrive.get_relative_upload_path(
-            save_path.replace("\\", "/").rstrip("/"), local_path
+        # Same deterministic remote path as the uploader (URL budget aware).
+        return CloudDrive.webdav_remote_relative_path(
+            runtime_app.cloud_drive_config, save_path, file_name or ""
         )
-        remote_dir = (
-            getattr(runtime_app.cloud_drive_config, "remote_dir", "") or ""
-        ).rstrip("/")
-        if remote_dir:
-            return f"{remote_dir}/{relative_path}"
-        return relative_path
 
     async def auto_retry_failed_upload(
         chat_id: int,
@@ -1413,6 +1525,9 @@ def main():
                 return
 
             record = (get_download_result().get(chat_id) or {}).get(message_id) or {}
+            if has_nonretryable_upload_failure(record):
+                logger.info("Auto-retry skipped: permanent WebDAV failure requires explicit retry")
+                return
             if record.get("state") != "upload_failed":
                 logger.info(
                     f"Auto-retry skipped: state is {record.get('state')!r} "
@@ -1458,6 +1573,9 @@ def main():
         """Schedule one delayed auto re-upload if budget remains."""
         profile_id = profile_id or "default"
         retry_key = (profile_id, int(chat_id), int(message_id))
+        record = (get_download_result().get(chat_id) or {}).get(message_id) or {}
+        if has_nonretryable_upload_failure(record):
+            return
         if retry_key in scheduled_auto_retries or retry_key in retrying_uploads:
             return
 

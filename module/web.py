@@ -471,11 +471,34 @@ def config():
 def test_webdav():
     """Test WebDAV connection"""
     try:
-        data = request.json
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"success": False, "message": "需要 JSON 请求"}), 400
         url = data.get("url")
-        username = data.get("username")
-        password = data.get("password")
-        
+        username = data.get("username", "")
+        password = data.get("password", "")
+        username = "" if username is None else username
+        password = "" if password is None else password
+        if not isinstance(url, str) or not isinstance(username, str) or not isinstance(password, str):
+            return jsonify({"success": False, "message": "地址、用户名和密码必须为字符串"}), 400
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+            return jsonify({"success": False, "message": "需要无内嵌凭据的 HTTP(S) WebDAV 地址"}), 400
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            return jsonify({"success": False, "message": "WebDAV 端口无效"}), 400
+        if "use_saved_password" in data and type(data["use_saved_password"]) is not bool:
+            return jsonify({"success": False, "message": "use_saved_password 必须为布尔值"}), 400
+        if data.get("use_saved_password") is True and not password:
+            saved_drive = _raw_current_config().get("upload_drive") or {}
+            saved_url = urllib.parse.urlsplit(saved_drive.get("webdav_url") or "")
+            def origin(value):
+                return (value.scheme.lower(), (value.hostname or "").lower(), value.port or (443 if value.scheme.lower() == "https" else 80))
+            if origin(parsed) != origin(saved_url) or username != (saved_drive.get("webdav_username") or ""):
+                return jsonify({"success": False, "message": "地址主机/协议/端口或账号已改变，请填写新密码后测试"}), 400
+            password = saved_drive.get("webdav_password") or ""
+            if not password:
+                return jsonify({"success": False, "message": "没有已保存的 WebDAV 密码，请填写后测试"}), 400
+
         # Create a new loop for this thread to run the async task
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
@@ -484,9 +507,10 @@ def test_webdav():
         finally:
             loop.close()
 
-        return jsonify({"success": success, "message": message})
-    except Exception as e:
-        return jsonify({"success": False, "message": str(e)})
+        public_message = str(message).replace(password, "[redacted]") if password else str(message)
+        return jsonify({"success": success, "message": public_message})
+    except Exception as error:
+        return jsonify({"success": False, "message": f"WebDAV 测试失败（{type(error).__name__}）"}), 400
 
 
 @_flask_app.route("/clear_config_cache", methods=["GET", "POST"])
@@ -2201,11 +2225,15 @@ def _get_formatted_list(already_down=False):
             if hasattr(_app_instance, "save_path"):
                 config_save_path = _app_instance.save_path.replace("\\", "/").rstrip("/")
 
-            relative_path = CloudDrive.get_relative_upload_path(
-                config_save_path, local_path
+            remote_path = CloudDrive.webdav_remote_relative_path(
+                cloud_cfg, config_save_path, local_path
             )
-            if hasattr(cloud_cfg, 'remote_dir') and cloud_cfg.remote_dir:
-                remote_path = f"{cloud_cfg.remote_dir.rstrip('/')}/{relative_path}"
+            remote_root = (getattr(cloud_cfg, 'remote_dir', '') or '').strip('/')
+            relative_path = (
+                remote_path[len(remote_root) + 1:]
+                if remote_root and remote_path.startswith(remote_root + '/')
+                else remote_path
+            )
 
         # Valid Time
         created_ts = base_item.get("created_at") or base_item.get("start_time") or time.time()
